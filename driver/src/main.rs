@@ -12,9 +12,11 @@
 //! - every definition in order, and every macro expansion by number (kind and macro, not call
 //!   site): dependents refer to this crate's definitions and expansions by position, so a body
 //!   that adds a closure or a macro call shifts them and changes the hash;
-//! - positions as file, line and column, wherever dependents can see them: observable bodies,
-//!   definitions outside left-out bodies, expansions; byte offsets too for macro definitions,
-//!   whose tokens dependents' metadata records by offset;
+//! - positions as file, line and column, of everything outside left-out bodies (definitions,
+//!   signatures, attributes, expansions): rustc fingerprints them when a dependent reads this
+//!   crate's metadata, and an incremental session that finds this hash unchanged expects the
+//!   same fingerprints, or stops with an internal compiler error; byte offsets too for macro
+//!   definitions, whose tokens dependents' metadata records by offset;
 //! - the symbols dependents may link against instead of instantiating their own;
 //! - everything rustc's own crate hash covers besides the HIR (upstream crates, source file
 //!   names, options, visibilities, …).
@@ -169,9 +171,8 @@ impl<'tcx> Visitor<'tcx> for BodyWalker<'tcx> {
 }
 
 /// Whether the position of `def_id`'s definition can reach its crate's dependents: not when it
-/// is a function whose body they cannot observe (its header moves with every line added above
-/// it) or one of its lifetime parameters, nor a definition inside such a body. Decided from the
-/// definitions alone: rustc also creates definitions after lowering, which have no HIR.
+/// is inside a body they cannot observe. Decided from the definitions alone: rustc also creates
+/// definitions after lowering, which have no HIR.
 fn position_observable(tcx: TyCtxt<'_>, def_id: LocalDefId, private: &HashMap<LocalDefId, Option<Private>>) -> bool {
     let mut owner = def_id;
     let part = loop {
@@ -183,8 +184,7 @@ fn position_observable(tcx: TyCtxt<'_>, def_id: LocalDefId, private: &HashMap<Lo
             None => return true,
         }
     };
-    let Some(part) = part else { return true };
-    !(def_id == owner || part.defs.contains(&def_id) || (tcx.local_parent(def_id) == owner && tcx.def_kind(def_id) == DefKind::LifetimeParam))
+    !part.as_ref().is_some_and(|part| part.defs.contains(&def_id))
 }
 
 /// What a hashing context answers for a definition's path hash: from rustc 1.100 the fingerprint
@@ -197,7 +197,6 @@ type DefPathHashOf = rustc_data_structures::stable_hash::RawDefPathHash;
 /// How `Positions` hashes a span.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Spans {
-    Off,
     /// File, lines and columns: what diagnostics and debug information show.
     Lines,
     /// Also byte offsets into the file, which metadata records.
@@ -212,12 +211,14 @@ struct Positions<'h, 'a, 's> {
     hcx: &'h mut StableHashState<'a>,
     source_map: CachingSourceMapView<'s>,
     spans: Spans,
+    /// Spans left out: those that enclose bodies, and so grow with every line added to one.
+    enclosing: Vec<Span>,
     expansions: HashMap<(ExpnId, Spans), Fingerprint>,
 }
 
 impl<'h, 'a, 's> Positions<'h, 'a, 's> {
     fn new(hcx: &'h mut StableHashState<'a>, source_map: &'s SourceMap) -> Self {
-        Positions { hcx, source_map: CachingSourceMapView::new(source_map), spans: Spans::Lines, expansions: HashMap::new() }
+        Positions { hcx, source_map: CachingSourceMapView::new(source_map), spans: Spans::Lines, enclosing: Vec::new(), expansions: HashMap::new() }
     }
 
     /// A syntax context, by the expansions it is made of.
@@ -267,10 +268,11 @@ impl<'h, 'a, 's> Positions<'h, 'a, 's> {
 
 impl StableHashCtxt for Positions<'_, '_, '_> {
     fn stable_hash_span(&mut self, raw: RawSpan, hasher: &mut StableHasher) {
-        if self.spans == Spans::Off {
+        let span = Span::from_raw_span(raw);
+        if self.enclosing.contains(&span) {
             return;
         }
-        let span = Span::from_raw_span(raw).data_untracked();
+        let span = span.data_untracked();
         self.hash_ctxt(span.ctxt, hasher);
         if span.is_dummy() {
             std::hash::Hash::hash(&1u8, hasher);
@@ -293,12 +295,11 @@ impl StableHashCtxt for Positions<'_, '_, '_> {
     }
 
     fn stable_hash_controls(&self) -> StableHashControls {
-        StableHashControls { hash_spans: self.spans != Spans::Off }
+        StableHashControls { hash_spans: true }
     }
 
     fn assert_default_stable_hash_controls(&self, msg: &str) {
-        // As rustc's context: what is hashed with spans on (expansions) is never hashed without.
-        assert!(self.spans != Spans::Off && self.hcx.stable_hash_controls().hash_spans, "{msg}: hashed with spans off");
+        assert!(self.hcx.stable_hash_controls().hash_spans, "{msg}: hashed with spans off");
     }
 }
 
@@ -378,8 +379,9 @@ fn interface_hash(tcx: TyCtxt<'_>, krate: LocalCrate) -> Svh {
     let hash: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
         let mut h = StableHasher::new();
         let mut p = Positions::new(&mut hcx, tcx.sess.source_map());
-        // Spans are hashed only where dependents rely on them: a span's hash includes its length,
-        // and every item, impl and module enclosing an edited body grows with it.
+        // Every span outside the left-out bodies is hashed, except those enclosing bodies: a
+        // span's hash includes its length, and every function, impl and module around an edited
+        // body grows with it. Where those start, their definition's own span says (below).
         for owner in items.owners() {
             let Some(info) = tcx.lower_to_hir(owner.def_id).as_owner() else { continue };
             let left_out = private[&owner.def_id].as_ref();
@@ -390,29 +392,34 @@ fn interface_hash(tcx: TyCtxt<'_>, krate: LocalCrate) -> Svh {
                 // metadata records as offsets into this crate's source file.
                 p.spans(Spans::WithOffsets, |p| info.nodes.node().stable_hash(p, &mut h));
             } else {
-                p.spans(Spans::Off, |p| match (left_out, info.nodes.node()) {
+                let node = info.nodes.node();
+                p.enclosing = match node {
+                    rustc_hir::OwnerNode::Crate(module) => vec![module.spans.inner_span],
+                    rustc_hir::OwnerNode::Item(&rustc_hir::Item { kind: rustc_hir::ItemKind::Mod(_, module), span, .. }) => vec![span, module.spans.inner_span],
+                    node => vec![node.span()],
+                };
+                match (left_out, node) {
                     // A function whose bodies are left out: all of it but its body's number, which
                     // rustc gives the body after lowering its contents.
-                    (Some(_), rustc_hir::OwnerNode::Item(&rustc_hir::Item { owner_id, kind: rustc_hir::ItemKind::Fn { sig, ident, generics, body: _, has_body }, span, vis_span, eii })) => {
-                        owner_id.stable_hash(p, &mut h);
-                        sig.stable_hash(p, &mut h);
-                        ident.stable_hash(p, &mut h);
-                        generics.stable_hash(p, &mut h);
-                        has_body.stable_hash(p, &mut h);
-                        span.stable_hash(p, &mut h);
-                        vis_span.stable_hash(p, &mut h);
-                        eii.stable_hash(p, &mut h);
+                    (Some(_), rustc_hir::OwnerNode::Item(&rustc_hir::Item { owner_id, kind: rustc_hir::ItemKind::Fn { sig, ident, generics, body: _, has_body }, span: _, vis_span, eii })) => {
+                        owner_id.stable_hash(&mut p, &mut h);
+                        sig.stable_hash(&mut p, &mut h);
+                        ident.stable_hash(&mut p, &mut h);
+                        generics.stable_hash(&mut p, &mut h);
+                        has_body.stable_hash(&mut p, &mut h);
+                        vis_span.stable_hash(&mut p, &mut h);
+                        eii.stable_hash(&mut p, &mut h);
                     }
-                    (Some(_), rustc_hir::OwnerNode::ImplItem(&rustc_hir::ImplItem { ident, owner_id, generics, kind: rustc_hir::ImplItemKind::Fn(sig, _), impl_kind, span })) => {
-                        ident.stable_hash(p, &mut h);
-                        owner_id.stable_hash(p, &mut h);
-                        generics.stable_hash(p, &mut h);
-                        sig.stable_hash(p, &mut h);
-                        impl_kind.stable_hash(p, &mut h);
-                        span.stable_hash(p, &mut h);
+                    (Some(_), rustc_hir::OwnerNode::ImplItem(&rustc_hir::ImplItem { ident, owner_id, generics, kind: rustc_hir::ImplItemKind::Fn(sig, _), impl_kind, span: _ })) => {
+                        ident.stable_hash(&mut p, &mut h);
+                        owner_id.stable_hash(&mut p, &mut h);
+                        generics.stable_hash(&mut p, &mut h);
+                        sig.stable_hash(&mut p, &mut h);
+                        impl_kind.stable_hash(&mut p, &mut h);
                     }
-                    (_, node) => node.stable_hash(p, &mut h),
-                });
+                    (_, node) => node.stable_hash(&mut p, &mut h),
+                }
+                p.enclosing.clear();
             }
             for (id, body) in info.nodes.bodies.iter() {
                 if !left_out.is_some_and(|part| part.bodies.contains(id)) {
@@ -421,9 +428,9 @@ fn interface_hash(tcx: TyCtxt<'_>, krate: LocalCrate) -> Svh {
                     p.spans(Spans::Lines, |p| (*id, *body).stable_hash(p, &mut h));
                 }
             }
-            p.spans(Spans::Off, |p| {
-                // The attributes themselves (their precomputed hash includes positions), and of the
-                // maps keyed by HIR node, the entries outside left-out bodies.
+            p.spans(Spans::Lines, |p| {
+                // The attributes themselves (their precomputed hash includes byte offsets), and of
+                // the maps keyed by HIR node, the entries outside left-out bodies.
                 let attrs: Vec<_> = info.attrs.map.iter().filter(|(id, _)| !inside.contains(id)).collect();
                 attrs.stable_hash(p, &mut h);
                 info.attrs.define_opaque.stable_hash(p, &mut h);
@@ -454,7 +461,7 @@ fn interface_hash(tcx: TyCtxt<'_>, krate: LocalCrate) -> Svh {
             debugger_visualizers.stable_hash(p, &mut h);
             // Every definition by its number (dependents refer to them by number), with its
             // header's position where dependents can see it (diagnostics and debug information
-            // point there). Except the generic parameters rustc gives an opaque type after
+            // point there), but the crate's own, which is its whole root file. Except the generic parameters rustc gives an opaque type after
             // lowering, numbered in an order the parallel frontend varies: dependents never
             // name them, so they count as a set.
             let in_hir: HashSet<LocalDefId> = items.definitions().collect();

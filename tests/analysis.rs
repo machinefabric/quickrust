@@ -1430,6 +1430,78 @@ fn test0216_a_crate_that_reexports_another_is_compiled_again_after_any_edit_of_i
     assert!(cache_results(&sb).iter().any(|(n, r)| n == "mid" && r != "hit"), "{:#?}", cache_details(&sb));
 }
 
+// TEST0368: A crate compiled incrementally after positions moved in one it depends on is compiled by the driver
+#[test]
+fn test0368_a_crate_compiled_incrementally_after_positions_moved_in_one_it_depends_on_is_compiled_by_the_driver() {
+    // rustc keeps what it read of a dependency for as long as that dependency's crate hash stays
+    // the same, and stops with an internal compiler error when it then reads another position.
+    let sb = Sandbox::new("cutoff-positions");
+    sb.file("w/Cargo.toml", "[workspace]\nmembers = [\"low\", \"top\"]\nresolver = \"2\"\n");
+    sb.file("w/low/Cargo.toml", "[package]\nname = \"low\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    sb.file("w/low/src/lib.rs", "pub mod plain;\npub mod documented;\npub mod bounded;\npub mod methods;\n");
+    let plain = sb.file("w/low/src/plain.rs", "pub fn first(n: u32) -> u32 {\n    n + 1\n}\n\npub fn second(n: u32) -> u32 {\n    n + 2\n}\n");
+    let documented = sb.file("w/low/src/documented.rs", "\n/// Adds three.\n#[must_use]\npub fn third(n: u32) -> u32 {\n    n + 3\n}\n");
+    let bounded = sb.file("w/low/src/bounded.rs", "pub fn same<T>(t: T) -> T\nwhere\n    T: Copy,\n    T: std::fmt::Debug,\n{\n    t\n}\n");
+    let methods = sb.file("w/low/src/methods.rs", "pub struct Adder;\n\nimpl Adder {\n    pub fn four(&self, n: u32) -> u32 {\n        n + 4\n    }\n\n    pub fn five(&self, n: u32) -> u32 {\n        n + 5\n    }\n}\n");
+    sb.file("w/top/Cargo.toml", "[package]\nname = \"top\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlow = { path = \"../low\" }\n");
+    let main = |n: u32| format!("use low::{{bounded, documented, methods::Adder, plain}};\n\nfn main() {{\n    documented::third(0);\n    println!(\"{{}}\", bounded::same(plain::first(0) + plain::second(0) + documented::third(0) + Adder.four(0) + Adder.five(0)) + {n});\n}}\n");
+    let top = sb.file("w/top/src/main.rs", &main(0));
+    let w = sb.dir.join("w");
+    build_driver(&sb, &w);
+    let cargo = || {
+        let mut c = sb.cargo(&w);
+        c.env("QRUST_EARLY_CUTOFF", "auto").env("QRUST_CACHE_ARTIFACTS_MIN_LINK_MS", "0");
+        c
+    };
+    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "15\n");
+
+    let edits = [
+        ("a line added to a body moves the function below it", &plain, "    n + 1\n", "    let n = n + 1;\n    n\n"),
+        ("a documentation comment moves away from its function", &documented, "\n/// Adds three.\n", "/// Adds three.\n\n"),
+        ("a bound moves on its line, inside its function's header", &bounded, "    T: Copy,", "        T: Copy,"),
+        ("a line added to a method's body moves the method below it", &methods, "        n + 4\n", "        let n = n + 4;\n        n\n"),
+        ("a line added to a file moves every function in it", &plain, "pub fn first", "// Two functions.\npub fn first"),
+    ];
+    for (i, (what, file, from, to)) in edits.into_iter().enumerate() {
+        let text = fs::read_to_string(file).unwrap();
+        assert!(text.contains(from), "{what}: {text}");
+        fs::write(file, text.replacen(from, to, 1)).unwrap();
+        fs::write(&top, main(i as u32 + 1)).unwrap();
+        let out = ok(cargo().args(["run", "-q"]));
+        assert!(!stderr(&out).contains("compiler driver failed"), "{what}: {}", stderr(&out));
+        assert_eq!(stdout(&out), format!("{}\n", 16 + i), "{what}");
+    }
+
+    // Lines added where nothing a dependent reads is below them move nothing: still cut off.
+    let text = fs::read_to_string(&plain).unwrap();
+    fs::write(&plain, text.replace("    n + 2\n", "    let n = n + 2;\n    n\n")).unwrap();
+    let text = fs::read_to_string(&methods).unwrap();
+    fs::write(&methods, text.replace("        n + 5\n", "        let n = n + 5;\n        n\n")).unwrap();
+    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "20\n");
+    assert_eq!(links(&sb), vec![("top".to_string(), "relinked".to_string())], "{:#?}", cache_details(&sb));
+}
+
+// TEST0369: Cargo clippy passes after positions moved in a path dependency
+#[test]
+fn test0369_cargo_clippy_passes_after_positions_moved_in_a_path_dependency() {
+    // Outside the workspace the dependency is compiled by QuickRust's driver, and read by
+    // clippy-driver in an incremental session of its own, which nothing can fall back from.
+    let sb = Sandbox::new("clippy-positions");
+    sb.file("low/Cargo.toml", "[package]\nname = \"low\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n");
+    let low = sb.file("low/src/lib.rs", "pub fn first(n: u32) -> u32 {\n    n + 1\n}\n\npub fn second(n: u32) -> u32 {\n    n + 2\n}\n");
+    sb.file("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nlow = { path = \"../low\" }\n");
+    let main = sb.file("app/src/main.rs", "fn main() {\n    println!(\"{}\", low::first(1) + low::second(2));\n}\n");
+    let app = sb.dir.join("app");
+    if !run(sb.upstream(&app).args(["clippy", "--version"])).status.success() {
+        return;
+    }
+    build_driver(&sb, &app);
+    ok(sb.cargo(&app).arg("clippy").env("QRUST_EARLY_CUTOFF", "auto"));
+    fs::write(&low, fs::read_to_string(&low).unwrap().replace("    n + 1\n", "    let n = n + 1;\n    n * 3\n")).unwrap();
+    fs::write(&main, fs::read_to_string(&main).unwrap().replace("second(2)", "second(3)")).unwrap();
+    ok(sb.cargo(&app).arg("clippy").env("QRUST_EARLY_CUTOFF", "auto"));
+}
+
 // TEST0217: Cargo check caches binaries too
 #[test]
 fn test0217_cargo_check_caches_binaries_too() {
