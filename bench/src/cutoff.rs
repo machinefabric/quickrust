@@ -14,6 +14,9 @@
 //! succeed: rustc verifies, in an incremental session, what it reads from a crate whose hash
 //! did not change.
 //!
+//! The gate stops with an error, and passes nothing, when it had nothing to compare: no source edited,
+//! no library among the outputs, or no crate restored after any edit.
+//!
 //! Both byte-compared sides build without incremental compilation, without rustc's parallel
 //! frontend and without the wild linker: neither of those two produces the same bytes twice (under several
 //! threads rustc numbers nested statics in a varying order; wild sets one section's entry size
@@ -203,6 +206,43 @@ fn outputs(target: &Path) -> BTreeMap<String, PathBuf> {
     out
 }
 
+/// The outputs that differ between the loop's build (`a`) and the one from nothing (`b`). An error when
+/// there is no library to compare: every workload has some, and agreeing about none says nothing.
+fn differences(a: &BTreeMap<String, PathBuf>, b: &BTreeMap<String, PathBuf>) -> Result<Vec<String>, String> {
+    if !b.keys().any(|rel| rel.ends_with(".rlib")) {
+        return Err("no library among the outputs of the build from nothing: this Cargo writes them where the gate does not look".into());
+    }
+    let mut differ = Vec::new();
+    for (rel, pb) in b {
+        match a.get(rel) {
+            Some(pa) if matches!((fs::read(pa), fs::read(pb)), (Ok(x), Ok(y)) if x == y) => {}
+            Some(_) => differ.push(rel.clone()),
+            None => differ.push(format!("{} (only built from nothing)", rel)),
+        }
+    }
+    differ.extend(a.keys().filter(|rel| !b.contains_key(*rel)).map(|rel| format!("{} (only in the loop)", rel)));
+    Ok(differ)
+}
+
+/// Whether every edit of the report agreed. An error when the report shows nothing about early cut-off:
+/// a workload without an edit, or no crate restored after any edit of any workload.
+fn verdict(report: &[Value]) -> Result<bool, String> {
+    let edits = |w: &Value| w["edits"].as_array().cloned().unwrap_or_default();
+    if report.is_empty() {
+        return Err("no workload was built, so nothing was compared".into());
+    }
+    if let Some(w) = report.iter().find(|w| edits(w).is_empty()) {
+        return Err(format!("[{}] no source was edited, so nothing was compared", w["workload"].as_str().unwrap_or("?")));
+    }
+    let all: Vec<Value> = report.iter().flat_map(edits).collect();
+    let empty = |v: &Value| v.as_array().map_or(true, |a| a.is_empty());
+    let agree = all.iter().all(|e| empty(&e["differ"]));
+    if agree && all.iter().all(|e| empty(&e["restored"])) {
+        return Err("no crate was restored after any edit, so nothing early cut-off does was compared: either it does not work with this toolchain, or the workloads are single crates".into());
+    }
+    Ok(agree)
+}
+
 /// What the latest build in a QuickRust home did per unit: (crate name, cache result, or `relinked`
 /// for a unit linked again from its kept objects).
 fn unit_results(home: &Path) -> Vec<(String, String)> {
@@ -229,7 +269,6 @@ fn unit_results(home: &Path) -> Vec<(String, String)> {
 /// whether every edit passed.
 pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Value, bool) {
     let drivers = ctx.drivers.as_ref().unwrap_or_else(|e| fail(&format!("the cut-off gate needs QuickRust's compiler driver, which could not be built: {}", e)));
-    let mut all_pass = true;
     let mut report = Vec::new();
     for w in workloads {
         let base = ctx.work.join("cutoff").join(&w.name);
@@ -326,20 +365,7 @@ pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Valu
             let (a_out, b_out) = (outputs(&target_a), outputs(&target));
             match &b {
                 Err(e) => differ.push(format!("the edited source does not build from nothing: {}", e)),
-                Ok(()) => {
-                    // A comparison without a single library would agree about nothing.
-                    if !b_out.keys().any(|rel| rel.ends_with(".rlib")) {
-                        fail(&format!("[{}] no library among the outputs of the build in {}: this Cargo writes them where the gate does not look", w.name, target.display()));
-                    }
-                    for (rel, pb) in &b_out {
-                        match a_out.get(rel) {
-                            Some(pa) if fs::read(pa).ok() == fs::read(pb).ok() => {}
-                            Some(_) => differ.push(rel.clone()),
-                            None => differ.push(format!("{} (only built from nothing)", rel)),
-                        }
-                    }
-                    differ.extend(a_out.keys().filter(|rel| !b_out.contains_key(*rel)).map(|rel| format!("{} (only in the loop)", rel)));
-                }
+                Ok(()) => differ.extend(differences(&a_out, &b_out).unwrap_or_else(|e| fail(&format!("[{}] {} (in {})", w.name, e, target.display())))),
             }
             let _ = fs::remove_dir_all(&target);
             fs::remove_dir_all(&home_b).unwrap_or_else(|e| fail(&format!("cannot remove {}: {}", home_b.display(), e)));
@@ -347,7 +373,6 @@ pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Valu
             fs::rename(&target_a, &target).unwrap_or_else(|e| fail(&e.to_string()));
             fs::write(&path, &original).unwrap_or_else(|e| fail(&e.to_string()));
             let pass = differ.is_empty();
-            all_pass &= pass;
             done += 1;
             println!("  {} {}", if pass { "SAME" } else { "DIFFERENT" }, label);
             let listed = |v: &[&str]| if v.is_empty() { "none".to_string() } else { v.join(", ") };
@@ -365,7 +390,8 @@ pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Valu
         report.push(json!({ "workload": w.name, "rev": w.rev, "edits": rows, "skipped": skipped }));
         let _ = fs::remove_dir_all(&base);
     }
-    (json!(report), all_pass)
+    let pass = verdict(&report).unwrap_or_else(|e| fail(&e));
+    (json!(report), pass)
 }
 
 #[cfg(test)]
@@ -431,6 +457,37 @@ mod tests {
         for target in ["shared", "unit"] {
             assert_eq!(compiled_sources(&dir.join("co"), &dir.join(target)), ["src/lib.rs"], "{}", target);
         }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // TEST0376: The gate refuses to agree when it compared nothing
+    #[test]
+    fn test0376_the_gate_refuses_to_agree_when_it_compared_nothing() {
+        let dir = std::env::temp_dir().join(format!("qrust-bench-nothing-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            fs::write(dir.join(name), text).unwrap();
+            dir.join(name)
+        };
+        let of = |files: &[(&str, &PathBuf)]| files.iter().map(|(rel, p)| (rel.to_string(), p.to_path_buf())).collect::<BTreeMap<_, _>>();
+        let (one, same, other) = (file("one", "1"), file("same", "1"), file("other", "2"));
+        // Two sides without a library agree about nothing, programs or not.
+        assert!(differences(&of(&[]), &of(&[])).unwrap_err().contains("no library"));
+        assert!(differences(&of(&[("debug/app", &one)]), &of(&[("debug/app", &same)])).unwrap_err().contains("no library"));
+        assert_eq!(differences(&of(&[("liba.rlib", &one)]), &of(&[("liba.rlib", &same)])).unwrap(), Vec::<String>::new());
+        assert_eq!(differences(&of(&[("liba.rlib", &one), ("x", &one)]), &of(&[("liba.rlib", &other), ("y", &one)])).unwrap(), ["liba.rlib", "y (only built from nothing)", "x (only in the loop)"]);
+        // Two files that cannot be read are not the same file.
+        let gone = dir.join("gone");
+        assert_eq!(differences(&of(&[("liba.rlib", &gone)]), &of(&[("liba.rlib", &gone)])).unwrap(), ["liba.rlib"]);
+
+        let edit = |restored: &[&str], differ: &[&str]| json!({ "restored": restored, "differ": differ });
+        let workload = |edits: Vec<Value>| json!({ "workload": "w", "edits": edits });
+        assert!(verdict(&[]).unwrap_err().contains("no workload"));
+        assert!(verdict(&[workload(vec![edit(&["mid"], &[])]), workload(vec![])]).unwrap_err().contains("[w] no source was edited"));
+        assert!(verdict(&[workload(vec![edit(&[], &[]), edit(&[], &[])])]).unwrap_err().contains("no crate was restored"));
+        assert_eq!(verdict(&[workload(vec![edit(&[], &[])]), workload(vec![edit(&["mid"], &[])])]), Ok(true));
+        assert_eq!(verdict(&[workload(vec![edit(&["mid"], &["liba.rlib"])])]), Ok(false));
+        assert_eq!(verdict(&[workload(vec![edit(&[], &["liba.rlib"])])]), Ok(false));
         fs::remove_dir_all(&dir).ok();
     }
 }
