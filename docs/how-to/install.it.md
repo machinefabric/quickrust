@@ -18,9 +18,9 @@ qrust setup
 Con apt (Debian, Ubuntu):
 
 ```bash
-curl -fsSL https://release.machinefabric.com/packages/keys/repo-signing-prod.asc \
-  | sudo gpg --dearmor -o /usr/share/keyrings/machinefabric.gpg
-echo "deb [signed-by=/usr/share/keyrings/machinefabric.gpg] https://release.machinefabric.com/packages/apt stable main" \
+sudo curl -fsSL https://release.machinefabric.com/packages/keys/repo-signing-prod.asc \
+  -o /usr/share/keyrings/machinefabric.asc
+echo "deb [signed-by=/usr/share/keyrings/machinefabric.asc] https://release.machinefabric.com/packages/apt stable main" \
   | sudo tee /etc/apt/sources.list.d/machinefabric.list
 sudo apt update && sudo apt install quickrust
 qrust setup
