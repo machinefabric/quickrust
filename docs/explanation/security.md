@@ -172,14 +172,17 @@ replaces the workspace root, the home directory, QuickRust's Cargo home, QuickRu
 
 ## Deleting
 
-QuickRust deletes only inside its own cache (`~/.qrust/cache`), whose content it created and can
+To make room, QuickRust deletes inside its own cache (`~/.qrust/cache`), whose content it created and can
 rebuild or download again: workspaces' build directories, artifact cache entries, compiler
 drivers, sources of installed programs, unfinished downloads, remembered answers. Crates and git
 checkouts downloaded into QuickRust's Cargo home are removed by Cargo itself (`cargo -Zgc clean gc`,
 which waits for builds reading them), at QuickRust's request; QuickRust never deletes anything else
 there, and never your configuration or credentials. It never deletes in a project, in a target
 directory the user chose, or among toolchains (`qrust toolchain remove`, and channels' superseded
-releases after a day unused, aside). A collection never removes
+releases after a day unused, aside). Outside the cache, a collection removes one thing of
+QuickRust's own: the history it kept of a workspace whose folder no longer exists, once unused for
+7 days ([Files and directories](../reference/files.md#histories-of-workspaces-that-are-gone)).
+A collection never removes
 anything used in the last 15 minutes, a build directory a QuickRust command holds (its lock) or one
 a Cargo holds a lock in; it renames what it removes into `cache/tmp` before deleting it, so
 nothing is ever seen half deleted, and logs what each collection removed (`cache/gc-log.jsonl`:

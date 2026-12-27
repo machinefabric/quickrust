@@ -2328,3 +2328,39 @@ fn test0337_a_cache_moved_to_another_volume_is_copied_and_stays_warm() {
     assert_eq!(status["qrust_cache"]["max_bytes"].as_u64(), Some(size(&to)), "{}", status);
     fs::remove_dir_all(&to).unwrap();
 }
+
+// TEST0370: Qrust gc removes the history of a workspace whose folder is gone and leaves that of one whose folder is there
+#[test]
+fn test0370_qrust_gc_removes_the_history_of_a_workspace_whose_folder_is_gone_and_leaves_that_of_one_whose_folder_is_there() {
+    let sb = Sandbox::new("histories");
+    let (here, gone) = (sb.package("here", "here"), sb.package("gone", "gone"));
+    for p in [&here, &gone] {
+        ok(sb.cargo(p).arg("build"));
+    }
+    let store = |root: &std::path::Path| {
+        let root = fs::canonicalize(root).unwrap();
+        let of = |d: &std::path::PathBuf| fs::read(d.join("workspace.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["root"].as_str().map(std::path::Path::new) == Some(root.as_path()));
+        fs::read_dir(sb.home.join("workspaces")).unwrap().flatten().map(|e| e.path()).find(of).unwrap()
+    };
+    let (kept, lost) = (store(&here), store(&gone));
+    fs::remove_dir_all(&gone).unwrap();
+    let histories = |v: &Value| -> Vec<String> { v["removed"].as_array().unwrap().iter().filter(|r| r["kind"] == "workspace histories").map(|r| r["path"].as_str().unwrap().to_string()).collect() };
+    // Used a moment ago: its workspace may be on a disk that is only away.
+    let early = json_out(sb.qrust(&here).args(["gc", "--format", "json"]));
+    assert!(histories(&early).is_empty() && lost.exists(), "{}", early);
+    // Both unused for eight days.
+    let ago = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    for d in [&kept, &lost] {
+        for p in fs::read_dir(d).unwrap().flatten().map(|e| e.path()).chain([d.clone()]) {
+            fs::File::open(p).unwrap().set_modified(ago).unwrap();
+        }
+    }
+    let shown = stdout(&ok(sb.qrust(&here).args(["gc", "--dry-run"])));
+    assert!(shown.contains("workspace histories") && shown.contains(lost.to_str().unwrap()) && lost.exists(), "{}", shown);
+    let done = json_out(sb.qrust(&here).args(["gc", "--format", "json"]));
+    assert_eq!(histories(&done), [lost.display().to_string()], "{}", done);
+    assert!(done["histories_bytes"].as_u64().unwrap() > 0, "{}", done);
+    assert!(!lost.exists() && kept.join("sessions").is_dir());
+    // The history kept is still read.
+    sb.report(&here, "latest");
+}

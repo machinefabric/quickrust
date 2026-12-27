@@ -15,7 +15,7 @@ QuickRust crea le sue directory con modalità 0700. I percorsi qui sotto usano l
 | `~/.qrust/installs.json` | ciò che `qrust install` ha installato, per radice e pacchetto (`qrust install --list`) | usa invece `qrust uninstall` |
 | `~/.qrust/toolchains/` | le toolchain Rust installate da QuickRust (`qrust toolchain list`); `channels.json` indica quale release corrisponde a ciascun canale, quella predefinita e le toolchain collegate | usa `qrust toolchain remove`; una toolchain cancellata viene installata di nuovo al suo uso successivo |
 | `~/.qrust/cargo/` | la home di Cargo di QuickRust: `config.toml`, `credentials.toml` (modalità 0600), l'indice e i sorgenti del registro, i checkout git | le directory del registro e di git vengono scaricate di nuovo; `config.toml` e `credentials.toml` sono tuoi |
-| `~/.qrust/workspaces/<id>/` | per ogni workspace: `workspace.json` (la sua radice), `sessions/` (i record delle esecuzioni), `events/` (gli eventi grezzi di rustc e l'output salvato), `runs/` (i report analizzati), `index/units.json` (gli ultimi fingerprint noti delle unità), `benchmarks/`, `remediations/`, `restore/` (i journal delle modifiche dei benchmark in corso) | la cronologia va persa |
+| `~/.qrust/workspaces/<id>/` | per ogni workspace: `workspace.json` (la sua radice), `sessions/` (i record delle esecuzioni), `events/` (gli eventi grezzi di rustc e l'output salvato), `runs/` (i report analizzati), `index/units.json` (gli ultimi fingerprint noti delle unità), `benchmarks/`, `remediations/`, `restore/` (i journal delle modifiche dei benchmark in corso, con gli originali dei file sorgente; non sono cronologia) | la cronologia va persa e, con un journal in `restore/`, anche l'originale di un file sorgente modificato da un benchmark. Una pulizia rimuove i dati di un workspace che non esiste più ([Cronologie di workspace che non esistono più](#histories-of-workspaces-that-are-gone)) |
 | `~/.qrust/workspaces/<id>/prebuilt/` | gli stamp delle build riuscite in un terminale: i file da cui ciascuna dipendeva, con dimensioni e orari (al massimo 32 per workspace) | la build successiva interroga Cargo |
 | `~/.qrust/active/` | un file per ogni sessione in corso | solo mentre non è in esecuzione alcun comando di QuickRust |
 | `~/.qrust/cargo-runs/` | un file vuoto per ogni processo di QuickRust che può eseguire un Cargo con la home di Cargo di QuickRust, chiamato con il suo id di processo, e il `.lock` sotto cui vengono scritti. Un programma della toolchain che QuickRust esegue con il suo nome (`rust-analyzer`, `rustfmt`, …) non ne ha: un Cargo che esegue è il `cargo` di QuickRust, che ha il proprio, così il rust-analyzer di un editor non impedisce alla pulizia di Cargo di essere eseguita; una pulizia esegue la pulizia di Cargo solo mentre nessuno di essi è in esecuzione ([Raccolta](#collection)). Un file il cui processo non esiste più non prenota nulla e viene rimosso dal comando o dalla pulizia successivi. Un comando che non riesce a scrivere il proprio file si ferma prima di eseguire Cargo. `.cleaning` è presente mentre una pulizia esegue la pulizia di Cargo: quando è iniziata e quale home di Cargo pulisce ([Interrompere una raccolta](#ending-a-collection)) | solo mentre non è in esecuzione alcun comando di QuickRust |
@@ -100,16 +100,32 @@ Una pulizia che termina senza raggiungere il suo obiettivo (`unmet`) elenca ciò
 | Innesco | Raccolta |
 |---|---|
 | dopo ogni comando, quando il disco è sotto `cache.min-free` (contando ciò che le pulizie hanno rimosso e che gli snapshot del volume conservano), la cache supera `cache.max-size` dello spazio libero perso dall'ultimo conteggio, oppure è passato un giorno dall'ultimo conteggio; non entro 15 minuti da una pulizia che non è riuscita a rientrare nei limiti. Quando il lavoro in corso ha tenuto la cache sopra la sua dimensione, la dimensione conta solo quando la cache ha perso un altro decimo di `cache.max-size` di spazio libero, o quando il primo di quel lavoro è uscito da `cache.working-window` | `qrust gc --background`, scollegato, alla priorità più bassa, senza tenere aperti l'input, l'output o l'errore standard del comando; nulla con `cache.gc = "off"`, e la raccolta resta dovuta per il comando successivo |
-| prima di un comando, quando il disco è sotto un quarto di `cache.min-free` (contato allo stesso modo) | nel comando, per al massimo dieci secondi, con una `NOTE`; i download di Cargo non vengono toccati |
+| prima di un comando, quando il disco è sotto un quarto di `cache.min-free` (contato allo stesso modo) | nel comando, per al massimo dieci secondi, con una `NOTE`; i download di Cargo e le cronologie di workspace che non esistono più non vengono toccati |
 | `qrust gc` | subito |
 
 `qrust cache status` mostra l'ultimo conteggio e le pulizie recenti; `qrust gc --dry-run` elenca ciò che una pulizia rimuoverebbe.
+
+### Cronologie di workspace che non esistono più {#histories-of-workspaces-that-are-gone}
+
+Ogni pulizia, tranne quella prima di un comando su un disco quasi pieno, rimuove anche la cronologia dei workspace che non esistono più, qualunque sia lo spazio disponibile: ogni `~/.qrust/workspaces/<id>/` la cui cartella radice del workspace non esiste più e che nulla ha usato per 7 giorni. È più dei 15 minuti che attende una directory di build, perché una cronologia non può essere ricreata.
+
+Restano:
+
+- la cronologia di un workspace la cui cartella radice esiste, qualunque cosa contenga;
+- quella la cui cartella radice QuickRust non può esaminare (permessi mancanti, un disco guasto);
+- quella con il journal di un benchmark in `restore/`, per quanto vecchia: contiene l'unico originale di un file sorgente in cui c'è ancora la modifica del benchmark ([Benchmark](benchmarks.md)). Se quell'originale non ti serve più, cancella i dati a mano;
+- `~/.qrust/workspaces/_none/`, per i comandi eseguiti fuori da un workspace.
+
+Un workspace su un disco non montato appare come uno che non esiste più. La sua cronologia resta per 7 giorni dopo l'ultimo uso. Se dopo quel termine una pulizia viene eseguita mentre il disco è ancora assente, la cronologia va persa. Il workspace in sé non viene toccato, e la sua build successiva inizia una nuova cronologia.
+
+`qrust gc` elenca ciascuna come `workspace histories`, e `qrust gc --dry-run` elenca ciò che verrebbe rimosso. Le cronologie non fanno parte della cache: non contano per `cache.max-size`, e `qrust cache status` non le conta. Lo spazio che restituiscono conta per `cache.min-free` quando sono sul disco della cache.
 
 ### Interrompere una raccolta {#ending-a-collection}
 
 Una raccolta può essere interrotta in qualunque momento, da un segnale, chiudendo il suo terminale o terminando il suo albero di processi, e la cache resta integra:
 
 - Tutto ciò che rimuove dalla cache di QuickRust viene prima rinominato in `tmp/`. Ciò che non è sparito dal suo posto è intero; ciò che è rimasto in `tmp/` viene rimosso da una raccolta successiva, quando ha più di un'ora.
+- Una cronologia che rimuove viene prima rinominata in `~/.qrust/workspaces/.removing/`. Ciò che vi è rimasto viene rimosso alla pulizia successiva.
 - `usage.json` e `gc-log.jsonl` vengono sostituiti per intero. Una raccolta interrotta prima di scrivere il suo conteggio lascia l'ultimo conteggio, così la raccolta resta dovuta dopo il comando successivo.
 - `gc.lock` e il lock in `~/.qrust/cargo-runs/` vengono rilasciati dal sistema operativo quando il processo che li tiene termina.
 - La pulizia di Cargo cancella un download file per file, e Cargo considera intero un sorgente estratto o un checkout il cui file marcatore è ancora presente. Una raccolta scrive `~/.qrust/cargo-runs/.cleaning` prima di eseguire la pulizia di Cargo e lo rimuove quando la pulizia di Cargo è terminata per intero. La pulizia di Cargo tiene il lock in `~/.qrust/cargo-runs/` finché non termina, anche quando la raccolta che l'ha avviata è terminata prima, e un comando che eseguirebbe Cargo la attende. Il comando successivo che esegue Cargo, o la raccolta successiva, trova `.cleaning` e prima rimuove ogni download che la pulizia di Cargo può avere iniziato a rimuovere: un sorgente estratto, un checkout, un clone git o un indice, di cui una qualunque directory è cambiata dall'inizio della pulizia. Cargo scarica o estrae di nuovo ciò che serve a una build. Quando la pulizia di Cargo fallisce, lo fa la raccolta stessa.

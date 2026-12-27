@@ -1152,7 +1152,7 @@ fn cmd_gc(raw: &[OsString]) -> CmdResult {
     let fs = crate::space::cache_volume(&cache)?.space;
     let policy = crate::space::policy(&cfg, &fs);
     let phase = crate::ui::Phase::start();
-    let done = crate::space::collect(&cache, crate::space::downloads().as_ref(), &policy, to, dry_run, None)?;
+    let done = crate::space::collect(&cache, crate::space::downloads().as_ref(), Some(&crate::store::workspaces_dir()), &policy, to, dry_run, None)?;
     // Recorded with what the collection did until then; the command fails with it.
     let failed = done.failed.clone().map_or(Ok(0), Err);
     if background {
@@ -1160,7 +1160,7 @@ fn cmd_gc(raw: &[OsString]) -> CmdResult {
     }
     if format == "json" {
         let removed: Vec<Value> = done.removed.iter().map(|r| json!({ "kind": r.kind.name(), "path": path_str(&r.path), "bytes": r.bytes, "why": r.why.to_string() })).collect();
-        println!("{}", serde_json::to_string_pretty(&json!({ "dry_run": dry_run, "before_bytes": done.before, "after_bytes": done.after, "removed": removed, "unmet": done.unmet, "left": crate::space::left_json(&done.left), "max_bytes": policy.max_bytes, "min_free": policy.min_free, "free": fs.available, "free_counted": done.free_before, "kept_by_snapshots": done.kept, "cargo_left": done.cargo_left, "failed": done.failed })).unwrap_or_default());
+        println!("{}", serde_json::to_string_pretty(&json!({ "dry_run": dry_run, "before_bytes": done.before, "after_bytes": done.after, "removed": removed, "unmet": done.unmet, "left": crate::space::left_json(&done.left), "max_bytes": policy.max_bytes, "min_free": policy.min_free, "free": fs.available, "free_counted": done.free_before, "kept_by_snapshots": done.kept, "histories_bytes": done.histories, "cargo_left": done.cargo_left, "failed": done.failed })).unwrap_or_default());
         return failed;
     }
     let removed = if dry_run { "would remove" } else { "removed" };
@@ -1180,7 +1180,8 @@ fn cmd_gc(raw: &[OsString]) -> CmdResult {
     }
     let verb = if dry_run { "Would free" } else { "Freed" };
     let kept = if done.kept > 0 { format!(" and {} removed that a snapshot still keeps", human_bytes(done.kept)) } else { String::new() };
-    phase.finish(failed.is_ok(), &format!("{} {}: QuickRust's cache {} -> {} (at most {}; keeps {} of the disk free, {} free now{}){}", verb, human_bytes(done.before.saturating_sub(done.after)), human_bytes(done.before), human_bytes(done.after), human_bytes(policy.max_bytes), human_bytes(policy.min_free), human_bytes(fs.available), kept, if done.unmet { format!(", short of its goal: {} kept, in use or within the working window", done.left_count()) } else { String::new() }));
+    let histories = if done.histories > 0 { format!(", {} of it the history of workspaces that are gone", human_bytes(done.histories)) } else { String::new() };
+    phase.finish(failed.is_ok(), &format!("{} {}{}: QuickRust's cache {} -> {} (at most {}; keeps {} of the disk free, {} free now{}){}", verb, human_bytes(done.before.saturating_sub(done.after) + done.histories), histories, human_bytes(done.before), human_bytes(done.after), human_bytes(policy.max_bytes), human_bytes(policy.min_free), human_bytes(fs.available), kept, if done.unmet { format!(", short of its goal: {} kept, in use or within the working window", done.left_count()) } else { String::new() }));
     failed
 }
 

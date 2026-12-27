@@ -125,6 +125,7 @@ Per svuotare la directory di build di un workspace, esegui `cargo clean` al suo 
 ## Rimuovi altre cose di grandi dimensioni {#remove-other-large-things}
 
 - Le toolchain non fanno parte della cache. Elencale con `qrust toolchain list` e rimuovi quelle che non usi più con `qrust toolchain remove <name>`; le release da cui un canale si è spostato vengono rimosse da QuickRust un giorno dopo il loro ultimo utilizzo.
+- La cronologia che QuickRust conserva di ogni workspace (`~/.qrust/workspaces`) non fa parte della cache. `qrust gc` e le pulizie in background rimuovono quella di un workspace la cui cartella non esiste più dopo 7 giorni di inutilizzo ([Cronologie di workspace che non esistono più](../reference/files.md#histories-of-workspaces-that-are-gone)).
 - I programmi installati con `qrust install` restano finché non li rimuovi con `qrust uninstall`; i loro sorgenti di build fanno parte della cache.
 - Una directory target che hai scelto tu (`--target-dir`, `CARGO_TARGET_DIR`) non viene mai ripulita: puliscila con `cargo clean`.
 

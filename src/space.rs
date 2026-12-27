@@ -38,6 +38,12 @@
 //! exists, for at most a day, the life of a Time Machine local snapshot. Anything else the disk
 //! does not show was taken by another writer, and the bounds go by the disk as it is.
 //!
+//! Every collection also removes the history QuickRust keeps of workspaces that are gone
+//! (`~/.qrust/workspaces/<id>`, see `store`), whatever the space: a store whose workspace's root
+//! does not exist and that nothing has used for 7 days (`abandoned_history`). It is no part of
+//! the cache and counts towards none of its size, but the room it gives back counts as free. The
+//! collection before a command on a nearly full disk leaves histories, like Cargo's downloads.
+//!
 //! Nothing used in the last 15 minutes is removed, nor a build directory a command holds (its
 //! lock) or Cargo is building in (Cargo's locks), nor one a running process holds
 //! (`builddir::holder`: a hold, a program run from it, a process working in it or in its
@@ -87,6 +93,12 @@ use std::time::{Duration, Instant};
 /// What was used this recently is never removed.
 pub const PROTECTED_NS: u64 = 15 * 60 * 1_000_000_000;
 const DAY_NS: u64 = 24 * 3_600 * 1_000_000_000;
+/// The history of a workspace that is gone goes once nothing has used it for this long. A build
+/// directory waits out `PROTECTED_NS` only, as it can be built again; a history cannot be made
+/// again, and its workspace may be on a disk that is not mounted now.
+const HISTORY_UNUSED_NS: u64 = 7 * DAY_NS;
+/// In the workspace stores' directory: a history being removed, renamed there first.
+const HISTORY_REMOVING: &str = ".removing";
 pub const USAGE: &str = "usage.json";
 /// The format of `USAGE`; a count of another is no count, and the next collection writes one.
 const USAGE_FORMAT: u64 = 4;
@@ -276,6 +288,8 @@ pub enum Kind {
     Registry,
     /// A copy of an installed program's source (`qrust install`).
     Source,
+    /// What QuickRust recorded of a workspace (`store::WsStore`), outside the cache.
+    History,
 }
 
 impl Kind {
@@ -289,6 +303,7 @@ impl Kind {
             Kind::Leftover => "leftovers",
             Kind::Registry => "crate and git downloads",
             Kind::Source => "program sources",
+            Kind::History => "workspace histories",
         }
     }
 }
@@ -963,6 +978,8 @@ pub struct Collected {
     /// What it and the collections before it removed that the volume's snapshots keep: counted
     /// as free while they do (see `Kept`).
     pub kept: u64,
+    /// Bytes of the histories of workspaces that are gone it removed: no part of `before` or `after`.
+    pub histories: u64,
     /// Why Cargo's downloads were left, when they were: a Cargo QuickRust started was running.
     pub cargo_left: Option<String>,
     /// Why the collection stopped short (a removal or Cargo failed), when it did; what it did
@@ -1197,18 +1214,20 @@ fn remove_dir_away(cache: &Path, dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(&doomed)
 }
 
-/// Collects the cache at `cache`, and the downloads of `downloads` (see the module notes).
+/// Collects the cache at `cache`, the downloads of `downloads`, and of the workspace stores in
+/// `histories` those whose workspace is gone (see the module notes).
 /// `dry_run`: says what would go. `max_total`: removes down to this size whatever the policy
 /// says (`qrust gc --to`). With a `deadline`, Cargo's downloads are left alone (Cargo waits for
 /// builds reading them). A removal or Cargo that fails stops it (`Collected::failed`), and what it
 /// did until then is counted and logged like any collection; `Err` only when the volume cannot be
 /// measured, or the running processes cannot be listed (nothing can be known to be unused).
-pub fn collect(cache: &Path, downloads: Option<&Downloads>, policy: &Policy, max_total: Option<u64>, dry_run: bool, deadline: Option<Instant>) -> Result<Collected, String> {
-    collect_on(cache, downloads, policy, max_total, dry_run, deadline, &|| volume(cache))
+pub fn collect(cache: &Path, downloads: Option<&Downloads>, histories: Option<&Path>, policy: &Policy, max_total: Option<u64>, dry_run: bool, deadline: Option<Instant>) -> Result<Collected, String> {
+    collect_on(cache, downloads, histories, policy, max_total, dry_run, deadline, &|| volume(cache))
 }
 
 /// `collect`, with the volume measured by `measure`.
-fn collect_on(cache: &Path, downloads: Option<&Downloads>, policy: &Policy, max_total: Option<u64>, dry_run: bool, deadline: Option<Instant>, measure: &dyn Fn() -> Result<Volume, String>) -> Result<Collected, String> {
+#[allow(clippy::too_many_arguments)]
+fn collect_on(cache: &Path, downloads: Option<&Downloads>, histories: Option<&Path>, policy: &Policy, max_total: Option<u64>, dry_run: bool, deadline: Option<Instant>, measure: &dyn Fn() -> Result<Volume, String>) -> Result<Collected, String> {
     let now = util::now_wall_ns();
     let start = measure()?;
     // What earlier collections removed that the volume's snapshots still keep counts as free, as
@@ -1279,6 +1298,21 @@ fn collect_on(cache: &Path, downloads: Option<&Downloads>, policy: &Policy, max_
                 break;
             }
         }
+    }
+    // The histories of workspaces that are gone: no part of the cache's size.
+    if let (Some(dir), None, None) = (histories, deadline, &out.failed) {
+        // Those of a home on another disk than the cache free none of the cache's disk.
+        let frees_disk = same_volume(cache, dir);
+        let (gone, stopped) = collect_histories(dir, newest_snapshot.filter(|_| frees_disk), now, dry_run);
+        for (removal, kept) in gone {
+            out.histories += removal.bytes;
+            if frees_disk {
+                available = available.saturating_add(removal.bytes);
+                kept_now += kept;
+            }
+            out.removed.push(removal);
+        }
+        out.failed = stopped;
     }
     // 2: while the bounds are exceeded, what frees the most for how long it has gone unused; the
     // work in hand last, and only for the disk's free space or the size `qrust gc --to` asks for.
@@ -1426,6 +1460,57 @@ fn collect_on(cache: &Path, downloads: Option<&Downloads>, policy: &Policy, max_
         }
     }
     Ok(out)
+}
+
+/// The root of the workspace whose store is `dir`, when the store is nobody's any more: the root
+/// does not exist, and nothing has used the store for `HISTORY_UNUSED_NS`. A root that cannot be
+/// looked at (no permission, a disk that fails) is not known to be gone, nor is that of a store
+/// that names none (`_none`, for commands run outside a workspace). A store with the journal of a
+/// benchmark's edit still in progress stays: it holds the only original of a source file that
+/// has the benchmark's edit in it, wherever that file is (`bench::recover_interrupted`).
+fn abandoned_history(dir: &Path, now: u64) -> Option<PathBuf> {
+    let root = PathBuf::from(util::read_json(&dir.join("workspace.json"))?["root"].as_str()?);
+    if !matches!(root.try_exists(), Ok(false)) {
+        return None;
+    }
+    // Every command adds or replaces a file in one of the store's directories, which changes it.
+    let used = entries(dir).iter().map(|p| mtime(p)).fold(mtime(dir), u64::max);
+    let editing = entries(&dir.join("restore")).iter().any(|p| p.extension().is_some_and(|e| e == "json"));
+    (used + HISTORY_UNUSED_NS < now && !editing).then_some(root)
+}
+
+/// Removes, of the workspace stores in `histories`, those of workspaces that are gone
+/// (`abandoned_history`): each with the bytes of it the snapshot taken at `newest_snapshot` keeps;
+/// and why it stopped, if a removal failed. Each is renamed into `HISTORY_REMOVING` first, so that
+/// a removal ended part way leaves no store in part; what one left there goes first.
+fn collect_histories(histories: &Path, newest_snapshot: Option<u64>, now: u64, dry_run: bool) -> (Vec<(Removal, u64)>, Option<String>) {
+    let mut removed = vec![];
+    let removing = histories.join(HISTORY_REMOVING);
+    if !dry_run && removing.exists() {
+        if let Err(e) = fs::remove_dir_all(&removing) {
+            return (removed, Some(format!("cannot remove {}: {}", removing.display(), e)));
+        }
+    }
+    for dir in entries(histories).into_iter().filter(|d| *d != removing) {
+        let Some(root) = abandoned_history(&dir, now) else { continue };
+        let mut unit = Unit { kind: Kind::History, path: dir, companions: vec![], last_used_ns: 0, orphan: None, workspace: None, held: None, own_bytes: 0, own_kept: 0, shared: vec![] };
+        let mut links = Links::default();
+        measure(&unit.path.clone(), &mut unit, &mut links.map, newest_snapshot);
+        let freed = links.release(&unit);
+        if !dry_run {
+            let doomed = removing.join(unit.path.file_name().unwrap_or_default());
+            if let Err(e) = util::create_private_dir(&removing).and_then(|_| fs::rename(&unit.path, &doomed)).and_then(|_| fs::remove_dir_all(&doomed)) {
+                return (removed, Some(format!("cannot remove {}: {}", unit.path.display(), e)));
+            }
+        }
+        removed.push((Removal { kind: Kind::History, path: unit.path, bytes: freed.bytes, why: Why::Unusable(format!("its workspace {} is gone", root.display())) }, freed.kept));
+    }
+    if !dry_run && removing.exists() {
+        if let Err(e) = fs::remove_dir(&removing) {
+            return (removed, Some(format!("cannot remove {}: {}", removing.display(), e)));
+        }
+    }
+    (removed, None)
 }
 
 /// What the bounds still need of Cargo's downloads once `freed` bytes of them are gone, with the
@@ -1636,7 +1721,7 @@ fn before_command_in(cfg: &Config, cache: &Path) -> Option<Result<Collected, Str
         return None;
     }
     let _lock = util::ExclusiveLock::try_acquire(&cache.join("gc.lock")).ok()??;
-    Some(collect(&cache, None, &policy, None, false, Some(Instant::now() + Duration::from_secs(10))))
+    Some(collect(&cache, None, None, &policy, None, false, Some(Instant::now() + Duration::from_secs(10))))
 }
 
 #[cfg(test)]
@@ -1738,9 +1823,9 @@ mod tests {
         file(&c.join("downloads/fresh.tar.xz.part"), 10);
         // Within its size and with free disk: only what nothing can use goes.
         let roomy = Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: 0 };
-        let dry = collect(&c, None, &roomy, None, true, None).unwrap();
+        let dry = collect(&c, None, None, &roomy, None, true, None).unwrap();
         assert!(gone.exists(), "a dry run removes nothing");
-        let done = collect(&c, None, &roomy, None, false, None).unwrap();
+        let done = collect(&c, None, None, &roomy, None, false, None).unwrap();
         assert_eq!(dry.removed.len(), done.removed.len());
         let removed: Vec<&Path> = done.removed.iter().map(|r| r.path.as_path()).collect();
         assert_eq!(removed, [gone.as_path(), c.join("downloads/abc.tar.xz.part").as_path()]);
@@ -1748,7 +1833,7 @@ mod tests {
         assert!(old.exists() && older.exists() && fresh.exists() && c.join("downloads/fresh.tar.xz.part").exists());
         // Over its size: the least recently used first, never what was used in the last minutes.
         let tight = Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 };
-        let done = collect(&c, None, &tight, None, false, None).unwrap();
+        let done = collect(&c, None, None, &tight, None, false, None).unwrap();
         let removed: Vec<&Path> = done.removed.iter().map(|r| r.path.as_path()).collect();
         assert_eq!(removed, [older.as_path(), old.as_path()]);
         assert!(fresh.exists() && done.left_count() == 1, "{:?}", done.left);
@@ -1796,7 +1881,7 @@ mod tests {
             age(r, 2 * 3600);
         }
         let roomy = Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: 0 };
-        let done = collect(&c, None, &roomy, None, false, None).unwrap();
+        let done = collect(&c, None, None, &roomy, None, false, None).unwrap();
         let mut removed: Vec<&Path> = done.removed.iter().map(|r| r.path.as_path()).collect();
         removed.sort();
         assert_eq!(removed, [empty.as_path(), theirs.as_path(), unreadable.as_path()]);
@@ -1826,7 +1911,7 @@ mod tests {
         assert!(mine.is_file() && theirs.is_file());
         age(&theirs, 3600);
         let tight = Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 };
-        let done = collect(&c, None, &tight, None, false, None).unwrap();
+        let done = collect(&c, None, None, &tight, None, false, None).unwrap();
         // The older of the two stays, held; the other goes; and so does the record of a holder
         // that is gone.
         assert!(held.exists() && !idle.exists(), "{:?}", done.removed);
@@ -1837,7 +1922,7 @@ mod tests {
         fs::remove_file(&mine).unwrap();
         crate::builddir::hold(&held, gone).unwrap();
         age(&theirs, 3600);
-        collect(&c, None, &tight, None, false, None).unwrap();
+        collect(&c, None, None, &tight, None, false, None).unwrap();
         assert!(!held.exists() && !theirs.exists(), "a hold outlived its holder");
     }
 
@@ -1850,11 +1935,11 @@ mod tests {
         let d = c.join("builds/a-1");
         crate::builddir::mark_used_in(&c.join("builds"), &d, &a);
         assert!(!d.exists() && d.with_file_name("a-1.json").exists());
-        collect(&c, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        collect(&c, None, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         assert!(d.with_file_name("a-1.json").exists(), "the record of a directory about to be made was removed");
         // An old one, whose directory never came, goes.
         age(&d.with_file_name("a-1.json"), 2 * 3600);
-        collect(&c, None, &Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        collect(&c, None, None, &Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         assert!(!d.with_file_name("a-1.json").exists());
     }
 
@@ -1869,7 +1954,7 @@ mod tests {
         let _in_use = crate::builddir::in_use(&held).unwrap();
         file(&building.join("debug/.cargo-lock"), 0);
         let _cargo = util::ExclusiveLock::acquire(&building.join("debug/.cargo-lock")).unwrap();
-        let done = collect(&c, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        let done = collect(&c, None, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         assert!(done.removed.is_empty() && done.left_count() == 2, "{:?}", done);
         assert!(held.exists() && building.exists());
     }
@@ -1894,7 +1979,7 @@ mod tests {
         let c = cache();
         let (running, recent, idle, _build) = three_cards(&c);
         let policy = Policy { max_bytes: 1_000_000, min_free: 0, working_window_ns: EIGHT_HOURS_NS };
-        let done = collect(&c, None, &policy, None, false, None).unwrap();
+        let done = collect(&c, None, None, &policy, None, false, None).unwrap();
         assert_eq!(paths(&done), std::slice::from_ref(&idle), "{:?}", done);
         assert!(running.exists() && recent.exists() && !idle.exists());
         // Still above its size, and it says why each stays.
@@ -1912,7 +1997,7 @@ mod tests {
         assert!(due(&c, &policy, &disk(at_scan - policy.max_bytes / 10 - 1), now + PROTECTED_NS), "grown by more than a tenth of its size");
         assert!(due(&c, &policy, &disk(at_scan), now + 6 * 3_600 * 1_000_000_000), "the work in hand has left the window");
         // Without a working window the size takes the work in hand too, never the running build.
-        let done = collect(&c, None, &Policy { working_window_ns: 0, ..policy }, None, false, None).unwrap();
+        let done = collect(&c, None, None, &Policy { working_window_ns: 0, ..policy }, None, false, None).unwrap();
         assert_eq!(paths(&done), std::slice::from_ref(&recent), "{:?}", done);
         assert!(running.exists());
     }
@@ -1927,7 +2012,7 @@ mod tests {
         let (running, recent, idle, _build) = three_cards(&c);
         let policy = Policy { max_bytes: u64::MAX, min_free: 10_000_000, working_window_ns: EIGHT_HOURS_NS };
         let disk = std::cell::Cell::new(0);
-        let done = collect_on(&c, None, &policy, None, false, None, &fixed_volume(&disk, &[])).unwrap();
+        let done = collect_on(&c, None, None, &policy, None, false, None, &fixed_volume(&disk, &[])).unwrap();
         assert_eq!(paths(&done), [idle.clone(), recent.clone()], "{:?}", done);
         assert!(running.exists() && done.unmet);
         assert_eq!(done.window_ends, None, "the window kept nothing");
@@ -1935,13 +2020,13 @@ mod tests {
         let c = cache();
         let (running, recent, idle, _build) = three_cards(&c);
         let roomy = Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: EIGHT_HOURS_NS };
-        let done = collect(&c, None, &roomy, Some(1), false, None).unwrap();
+        let done = collect(&c, None, None, &roomy, Some(1), false, None).unwrap();
         assert_eq!(paths(&done), [idle.clone(), recent.clone()], "{:?}", done);
         assert!(running.exists());
         // Within its bounds, with the window: nothing of the three goes.
         let c = cache();
         let (running, recent, idle, _build) = three_cards(&c);
-        let done = collect(&c, None, &roomy, None, false, None).unwrap();
+        let done = collect(&c, None, None, &roomy, None, false, None).unwrap();
         assert!(done.removed.is_empty() && running.exists() && recent.exists() && idle.exists(), "{:?}", done);
     }
 
@@ -2016,11 +2101,98 @@ mod tests {
         age(&stray, 2 * 3600);
         let counted = scan(&c, util::now_wall_ns(), None).by_kind();
         assert!(counted.iter().any(|&(k, n, b)| k == Kind::Source && n == 2 && b >= 100_000), "{:?}", counted);
-        let done = collect(&c, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        let done = collect(&c, None, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         let removed: Vec<&Path> = done.removed.iter().map(|r| r.path.as_path()).collect();
         assert_eq!(removed, [part.as_path(), stray.as_path(), old.as_path(), build.as_path()]);
         assert!(!old.exists() && !copy_lock(&old).exists());
         assert!(held.exists() && done.left_count() == 1, "{:?}", done);
+    }
+
+    /// The store of the workspace at `root` in `histories`, every directory of it last changed
+    /// `ago_secs` ago.
+    fn history(histories: &Path, id: &str, root: &Path, ago_secs: u64) -> PathBuf {
+        let d = histories.join(id);
+        file(&d.join("sessions/s1.json"), 20_000);
+        file(&d.join("events/s1/e.json"), 20_000);
+        util::write_json(&d.join("workspace.json"), &json!({ "root": util::path_str(root), "created_at": "2026-10-01T00:00:00Z" })).unwrap();
+        aged(&d, ago_secs);
+        d
+    }
+
+    /// The store `d` as if nothing had changed in it for `ago_secs`.
+    fn aged(d: &Path, ago_secs: u64) {
+        for p in entries(d) {
+            age(&p, ago_secs);
+        }
+        age(d, ago_secs);
+    }
+
+    // TEST0371: Only a history whose workspace is known to be gone and that nothing used for a week goes, and none with a benchmark's edit in progress
+    #[test]
+    fn test0371_only_a_history_whose_workspace_is_known_to_be_gone_and_that_nothing_used_for_a_week_goes_and_none_with_a_benchmarks_edit_in_progress() {
+        const DAY: u64 = 86_400;
+        let c = cache();
+        let histories = c.parent().unwrap().join("workspaces");
+        let nowhere = c.parent().unwrap().join("nowhere");
+        let gone = history(&histories, "gone", &nowhere.join("a"), 8 * DAY);
+        let recent = history(&histories, "recent", &nowhere.join("b"), 6 * DAY);
+        // Its directories are old, and a command recorded a session in it since.
+        let used = history(&histories, "used", &nowhere.join("c"), 90 * DAY);
+        file(&used.join("sessions/s2.json"), 10);
+        age(&used, 90 * DAY);
+        let there = history(&histories, "there", &workspace(&c, "there"), 90 * DAY);
+        // Its root is there without a manifest: the folder exists.
+        let bare = c.parent().unwrap().join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        let bare = history(&histories, "bare", &bare, 90 * DAY);
+        // Commands run outside a workspace, which record no root.
+        let none = history(&histories, "_none", &nowhere, 90 * DAY);
+        fs::remove_file(none.join("workspace.json")).unwrap();
+        aged(&none, 90 * DAY);
+        // A benchmark's edit not undone: its store holds the source file's original.
+        let editing = history(&histories, "editing", &nowhere.join("d"), 90 * DAY);
+        file(&editing.join("restore/b1.json"), 10);
+        file(&editing.join("restore/b1.orig"), 10);
+        aged(&editing, 90 * DAY);
+        // A removal that ended part way.
+        file(&histories.join(".removing/left/runs/s1.json"), 10);
+        let mut kept = vec![recent, used, there, bare, none, editing];
+        // A root that cannot be looked at (its parent is a file) is not known to be gone.
+        #[cfg(unix)]
+        {
+            file(&c.parent().unwrap().join("a-file"), 10);
+            kept.push(history(&histories, "unknown", &c.parent().unwrap().join("a-file/ws"), 90 * DAY));
+        }
+        let roomy = Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: 0 };
+        let dry = collect(&c, None, Some(&histories), &roomy, None, true, None).unwrap();
+        assert!(gone.exists() && histories.join(".removing/left").exists(), "a dry run removes nothing");
+        let done = collect(&c, None, Some(&histories), &roomy, None, false, None).unwrap();
+        assert_eq!((done.failed.as_ref(), paths(&dry), paths(&done)), (None, vec![gone.clone()], vec![gone.clone()]));
+        assert_eq!(done.removed[0].why, Why::Unusable(format!("its workspace {} is gone", nowhere.join("a").display())));
+        assert!(done.histories >= 40_000 && done.histories == dry.histories && done.before == done.after, "a history is no part of the cache's size: {:?}", done);
+        let mut left = entries(&histories);
+        left.sort();
+        kept.sort();
+        assert_eq!(left, kept);
+        for d in &kept {
+            assert!(d.join("sessions/s1.json").is_file() && d.join("events/s1/e.json").is_file(), "{} is whole", d.display());
+        }
+    }
+
+    // TEST0372: The room the histories of workspaces that are gone give back counts towards the free space
+    #[test]
+    fn test0372_the_room_the_histories_of_workspaces_that_are_gone_give_back_counts_towards_the_free_space() {
+        let c = cache();
+        let idle = build_dir(&c, "a-1", &workspace(&c, "a"), 5 * 3600, 100_000);
+        let histories = c.parent().unwrap().join("workspaces");
+        let gone = history(&histories, "gone", &c.parent().unwrap().join("nowhere"), 8 * 86_400);
+        file(&gone.join("events/s1/output"), 4_000_000);
+        // The disk is 1 MB below its free space, and the history gives back more than the goal needs.
+        let disk = std::cell::Cell::new(3_000_000);
+        let policy = Policy { max_bytes: u64::MAX, min_free: 4_000_000, working_window_ns: 0 };
+        let done = collect_on(&c, None, Some(&histories), &policy, None, false, None, &fixed_volume(&disk, &[])).unwrap();
+        assert_eq!(paths(&done), [gone]);
+        assert!(idle.exists() && !done.unmet, "{:?}", done);
     }
 
     // TEST0338: Cargos downloads on another disk than the cache count towards its size only
@@ -2104,7 +2276,7 @@ mod tests {
         fs::remove_file(d.join("debug/deps/libx.rlib")).unwrap();
         fs::hard_link(&entry, d.join("debug/deps/libx.rlib")).unwrap();
         let tight = Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 };
-        let done = collect(&c, None, &tight, None, false, None).unwrap();
+        let done = collect(&c, None, None, &tight, None, false, None).unwrap();
         assert!(done.removed.is_empty() && entry.exists(), "the entry went for nothing: {:?}", done);
         assert!(done.unmet);
         assert_eq!(usage(&c).unwrap()["unmet"], json!(true));
@@ -2112,9 +2284,9 @@ mod tests {
         let used = util::now_wall_ns() - 3 * 3600 * 1_000_000_000;
         util::write_json(&d.with_file_name("w-1.json"), &json!({ "format": "qrust-build-dir-1", "workspace_root": util::path_str(&ws), "created_ns": used, "last_used_ns": used })).unwrap();
         // Within the working window the build directory is the work in hand, and keeps the entry.
-        let done = collect(&c, None, &Policy { working_window_ns: 8 * 3_600 * 1_000_000_000, ..tight }, None, false, None).unwrap();
+        let done = collect(&c, None, None, &Policy { working_window_ns: 8 * 3_600 * 1_000_000_000, ..tight }, None, false, None).unwrap();
         assert!(done.removed.is_empty() && entry.exists() && d.exists(), "{:?}", done);
-        let done = collect(&c, None, &tight, None, false, None).unwrap();
+        let done = collect(&c, None, None, &tight, None, false, None).unwrap();
         let removed: Vec<&Path> = done.removed.iter().map(|r| r.path.as_path()).collect();
         assert_eq!(removed, [c.join("artifacts/e/k1").as_path(), d.as_path()]);
         assert!(done.removed[1].bytes >= 64 * 1024 && !done.unmet, "{:?}", done);
@@ -2171,7 +2343,7 @@ mod tests {
         let m = (2 * short).div_ceil(5);
         let policy = Policy { max_bytes: u64::MAX, min_free: 4 * m, working_window_ns: 0 };
         let disk = std::cell::Cell::new(short);
-        let done = collect_on(&c, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
+        let done = collect_on(&c, None, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
         assert_eq!(paths(&done), [b[0].0.clone(), b[1].0.clone(), b[2].0.clone()], "not just the shortfall: {:?}", done);
         assert!(b[3..].iter().all(|(d, _)| d.exists()) && !done.unmet);
         // The snapshot keeps all of it: recorded under it, and counted as free, so nothing is due.
@@ -2230,7 +2402,7 @@ mod tests {
         let m = (2 * short).div_ceil(5);
         let policy = Policy { max_bytes: u64::MAX, min_free: 4 * m, working_window_ns: 0 };
         let disk = std::cell::Cell::new(short);
-        let first = collect_on(&c, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
+        let first = collect_on(&c, None, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
         assert_eq!(paths(&first).len(), 3);
         // Builds then write enough that, with what the first removed, the disk is half the next
         // directory below the floor; the snapshot still keeps what the first removed.
@@ -2238,7 +2410,7 @@ mod tests {
         let now = util::now_wall_ns();
         assert!(due(&c, &policy, &vol(1 << 40, disk.get(), &snap), now));
         // The second gives back that, and the margin: two directories, not all that is left.
-        let second = collect_on(&c, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
+        let second = collect_on(&c, None, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
         assert_eq!(paths(&second), [b[3].0.clone(), b[4].0.clone()], "{:?}", second);
         assert!(b[5].0.exists());
         assert_eq!(second.kept, first.kept + b[3].1 + b[4].1);
@@ -2256,14 +2428,14 @@ mod tests {
         // Other processes write as much as the collection frees: the disk never gains, and the
         // volume has no snapshot.
         let disk = std::cell::Cell::new(short);
-        let done = collect_on(&c, None, &policy, None, false, None, &fixed_volume(&disk, &[])).unwrap();
+        let done = collect_on(&c, None, None, &policy, None, false, None, &fixed_volume(&disk, &[])).unwrap();
         assert_eq!(paths(&done), [b[0].0.clone(), b[1].0.clone(), b[2].0.clone()], "{:?}", done);
         assert_eq!((done.kept, recorded_kept(&c)), (0, vec![]), "what others wrote was counted as kept by a snapshot");
         // The bounds go by the disk as it is: still below its floor, a collection is due.
         let now = util::now_wall_ns();
         assert_eq!(free(&c, &vol(1 << 40, short, &[]), now), short);
         assert!(due(&c, &policy, &vol(1 << 40, short, &[]), now), "the free-space floor no longer applies");
-        let again = collect_on(&c, None, &policy, None, false, None, &fixed_volume(&disk, &[])).unwrap();
+        let again = collect_on(&c, None, None, &policy, None, false, None, &fixed_volume(&disk, &[])).unwrap();
         assert!(!again.removed.is_empty() && again.kept == 0, "{:?}", again);
     }
 
@@ -2285,7 +2457,7 @@ mod tests {
         let bytes = |dirs: &[PathBuf]| dirs.iter().map(|d| s.units.iter().find(|u| &u.path == d).unwrap().bytes()).sum::<u64>();
         let disk = std::cell::Cell::new(1 << 30);
         let snapshots = [earlier, newest];
-        let done = collect_on(&c, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None, &fixed_volume(&disk, &snapshots)).unwrap();
+        let done = collect_on(&c, None, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None, &fixed_volume(&disk, &snapshots)).unwrap();
         assert_eq!(paths(&done).len(), 6, "{:?}", done);
         assert_eq!(done.kept, bytes(&before), "{} of {} written before the snapshot", done.kept, bytes(&before));
         assert!(bytes(&after) > 0);
@@ -2356,13 +2528,13 @@ mod tests {
         let d = Downloads { cargo_home, cargo, runs: CargoRuns { dir: home.join("cargo-runs") } };
         let mine = d.runs.register(std::process::id(), || {}).unwrap();
         let roomy = Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: 0 };
-        let done = collect(&c, Some(&d), &roomy, None, false, None).unwrap();
+        let done = collect(&c, Some(&d), None, &roomy, None, false, None).unwrap();
         assert!(!asked.exists(), "Cargo's clean ran while a Cargo did: {:?}", fs::read_to_string(&asked));
         assert!(done.cargo_left.as_deref().is_some_and(|l| l.contains(&std::process::id().to_string())), "{:?}", done);
         assert!(recent(&c, 1)[0]["cargo_left"].is_string(), "{:?}", recent(&c, 1));
         // Once that command's Cargo has ended, the next collection runs Cargo's clean.
         fs::remove_file(mine).unwrap();
-        let done = collect(&c, Some(&d), &roomy, None, false, None).unwrap();
+        let done = collect(&c, Some(&d), None, &roomy, None, false, None).unwrap();
         assert!(fs::read_to_string(&asked).unwrap().contains("clean gc"));
         assert!(done.cargo_left.is_none());
     }
@@ -2387,7 +2559,7 @@ mod tests {
         let disk = std::cell::Cell::new(short);
         let snap = [snapshot_now()];
         let policy = Policy { max_bytes: u64::MAX, min_free: 4 * (2 * short).div_ceil(5), working_window_ns: 0 };
-        let done = collect_on(&c, Some(&d), &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
+        let done = collect_on(&c, Some(&d), None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
         assert!(done.failed.as_deref().is_some_and(|e| e.contains("the package cache is broken")), "{:?}", done);
         assert!(!gone.exists() && !b[0].0.exists() && b[5].0.exists());
         // What it removed counts, though Cargo failed: the next check knows the snapshot keeps it.
@@ -2409,7 +2581,7 @@ mod tests {
         file(&part, 50_000);
         age(&part, 8 * 86_400);
         file(&c.join("tmp"), 0);
-        let done = collect(&c, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        let done = collect(&c, None, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         assert!(done.failed.as_deref().is_some_and(|e| e.contains("tmp") || e.contains("exists")), "{:?}", done);
         assert_eq!(paths(&done), [part]);
         assert!(b.iter().all(|(d, _)| d.exists()));
@@ -2417,7 +2589,7 @@ mod tests {
         assert!(line["failed"].is_string() && line["removed"].as_array().unwrap().len() == 1, "{}", line);
         assert_eq!(usage(&c).unwrap()["total_bytes"].as_u64(), Some(done.after));
         // A collection that fails before it removes anything is logged too.
-        let again = collect(&c, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        let again = collect(&c, None, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         assert!(again.failed.is_some() && again.removed.is_empty(), "{:?}", again);
         let lines = recent(&c, 5);
         assert!(lines.len() == 2 && lines[1]["failed"].is_string() && lines[1]["removed"] == json!([]), "{:?}", lines);
@@ -2434,7 +2606,7 @@ mod tests {
         let disk = std::cell::Cell::new(short);
         let snap = [snapshot_now()];
         let policy = Policy { max_bytes: u64::MAX, min_free: 4 * (2 * short).div_ceil(5), working_window_ns: 0 };
-        let done = collect_on(&c, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
+        let done = collect_on(&c, None, None, &policy, None, false, None, &fixed_volume(&disk, &snap)).unwrap();
         assert!(done.failed.as_deref().is_some_and(|e| e.contains("cannot record the count")), "{:?}", done);
         assert!(!b[0].0.exists());
         #[cfg(unix)]
@@ -2457,7 +2629,7 @@ mod tests {
         let d = build_dir(&c, "w-1", &ws, 3 * 3600, 1000);
         // A line as collections wrote them before: every removal by path.
         fs::write(c.join(LOG), "{\"at\":\"2026-10-21T09:26:39.766Z\",\"before\":1,\"after\":0,\"removed\":[{\"kind\":\"artifact cache\",\"path\":\"/x\",\"bytes\":1,\"why\":\"used least recently\"}]}\n").unwrap();
-        let done = collect(&c, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        let done = collect(&c, None, None, &Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         assert_eq!(done.removed.len(), 301);
         let text = fs::read_to_string(c.join(LOG)).unwrap();
         assert_eq!(text.lines().count(), 1, "a line of the old format stayed: {}", text);
@@ -2551,7 +2723,7 @@ mod tests {
         let shell = Started::sleeping(&std::env::current_exe().unwrap(), &session.join("src"));
         let agent = Started::sleeping(&std::env::current_exe().unwrap(), &tmp.join("checkout"));
         let tight = Policy { max_bytes: 1, min_free: 0, working_window_ns: 0 };
-        let done = collect(&c, None, &tight, None, false, None).unwrap();
+        let done = collect(&c, None, None, &tight, None, false, None).unwrap();
         assert!(ran_dir.exists() && session_dir.exists() && nested_dir.exists(), "a directory in use was collected: {:?}", done);
         assert!(!idle_dir.exists(), "{:?}", done);
         // Short of its goal, it says what it kept and why, by name.
@@ -2563,7 +2735,7 @@ mod tests {
         assert!(why(&nested_dir).contains(&agent.pid()) && why(&nested_dir).contains("checkout"), "{}", why(&nested_dir));
         // Once they have ended, the directories go.
         drop((running, shell, agent));
-        let done = collect(&c, None, &tight, None, false, None).unwrap();
+        let done = collect(&c, None, None, &tight, None, false, None).unwrap();
         assert!(!ran_dir.exists() && !session_dir.exists() && !nested_dir.exists(), "{:?}", done);
     }
 
@@ -2582,7 +2754,7 @@ mod tests {
         let rest = s.total() - large_bytes;
         let max_bytes = (rest + 64 * 1024) / 9 * 10 + 10;
         assert!(s.total() > max_bytes && rest <= max_bytes / 10 * 9);
-        let done = collect(&c, None, &Policy { max_bytes, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
+        let done = collect(&c, None, None, &Policy { max_bytes, min_free: 0, working_window_ns: 0 }, None, false, None).unwrap();
         assert_eq!(paths(&done), std::slice::from_ref(&large), "{:?}", done);
         assert!(small.exists() && !done.unmet, "{:?}", done);
         let named = &recent(&c, 1)[0]["named"];
@@ -2673,14 +2845,14 @@ mod tests {
         fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let d = Downloads { cargo_home: cargo_home.clone(), cargo: cargo.clone(), runs: CargoRuns { dir: home.join("cargo-runs") } };
         let roomy = Policy { max_bytes: u64::MAX, min_free: 0, working_window_ns: 0 };
-        let done = collect(&c, Some(&d), &roomy, None, false, None).unwrap();
+        let done = collect(&c, Some(&d), None, &roomy, None, false, None).unwrap();
         assert!(done.failed.as_deref().is_some_and(|e| e.contains("the package cache is broken")), "{:?}", done);
         assert!(!made[1].exists(), "the source Cargo's clean began to remove stays");
         assert!(made.iter().filter(|m| **m != made[1]).all(|m| m.join("src/more.rs").is_file()));
         assert!(!d.runs.cleaning().exists());
         // A clean that ends whole leaves its downloads to Cargo, and no mark.
         fs::write(&cargo, format!("#!/bin/sh\nrm -r '{}'\necho '     Removed 3 files, 30B total' >&2\n", made[2].display())).unwrap();
-        let done = collect(&c, Some(&d), &roomy, None, false, None).unwrap();
+        let done = collect(&c, Some(&d), None, &roomy, None, false, None).unwrap();
         assert!(done.failed.is_none(), "{:?}", done);
         assert!(!made[2].exists() && made[0].join("src/more.rs").is_file() && made[3].join("src/more.rs").is_file());
         assert!(!d.runs.cleaning().exists());

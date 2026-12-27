@@ -13,7 +13,10 @@
 //!     runs/<session>.json                 finalized, immutable report
 //!     index/units.json                    last known unit fingerprints
 //!     baselines/ benchmarks/ remediations/
+//!     restore/                            benchmark edits in progress (not history)
 //! ```
+//!
+//! The store of a workspace that is gone is removed by a collection (`space::collect`).
 
 use crate::util::{self, canon, path_str};
 use serde_json::{json, Value};
@@ -22,6 +25,11 @@ use std::path::{Path, PathBuf};
 
 pub fn workspace_id(root: &Path) -> String {
     util::sha256_hex(path_str(&canon(root)).as_bytes())[..16].to_string()
+}
+
+/// Where every workspace's store is.
+pub fn workspaces_dir() -> PathBuf {
+    util::qrust_home().join("workspaces")
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +43,7 @@ impl WsStore {
     /// Store for the workspace rooted at `root`, or the shared bucket for commands run outside one.
     pub fn open(root: Option<&Path>) -> WsStore {
         let id = root.map(workspace_id).unwrap_or_else(|| "_none".to_string());
-        let dir = util::qrust_home().join("workspaces").join(&id);
+        let dir = workspaces_dir().join(&id);
         WsStore { id, dir, root: root.map(|r| r.to_path_buf()) }
     }
 
@@ -136,7 +144,7 @@ impl WsStore {
 /// Every workspace QuickRust has seen on this machine, with its recorded root.
 pub fn known_workspaces() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(util::qrust_home().join("workspaces")) {
+    if let Ok(rd) = fs::read_dir(workspaces_dir()) {
         for e in rd.filter_map(|e| e.ok()) {
             if let Some(v) = util::read_json(&e.path().join("workspace.json")) {
                 if let Some(root) = v["root"].as_str() {

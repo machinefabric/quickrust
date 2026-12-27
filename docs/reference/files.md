@@ -15,7 +15,7 @@ QuickRust creates its directories with mode 0700. Paths below use the default ho
 | `~/.qrust/installs.json` | what `qrust install` installed, by root and package (`qrust install --list`) | use `qrust uninstall` instead |
 | `~/.qrust/toolchains/` | the Rust toolchains QuickRust installed (`qrust toolchain list`); `channels.json` says which release each channel names, the default, and the linked toolchains | use `qrust toolchain remove`; a deleted toolchain is installed again on its next use |
 | `~/.qrust/cargo/` | QuickRust's Cargo home: `config.toml`, `credentials.toml` (mode 0600), the registry index and sources, git checkouts | the registry and git directories are downloaded again; `config.toml` and `credentials.toml` are yours |
-| `~/.qrust/workspaces/<id>/` | per workspace: `workspace.json` (its root), `sessions/` (run records), `events/` (raw rustc events and stored output), `runs/` (analysed reports), `index/units.json` (last known unit fingerprints), `benchmarks/`, `remediations/`, `restore/` (journals of benchmark edits in progress) | history is lost |
+| `~/.qrust/workspaces/<id>/` | per workspace: `workspace.json` (its root), `sessions/` (run records), `events/` (raw rustc events and stored output), `runs/` (analysed reports), `index/units.json` (last known unit fingerprints), `benchmarks/`, `remediations/`, `restore/` (journals of benchmark edits in progress, with the source files' originals; not history) | history is lost, and with a journal in `restore/` the original of a source file a benchmark edited. A collection removes the store of a workspace that is gone ([Histories of workspaces that are gone](#histories-of-workspaces-that-are-gone)) |
 | `~/.qrust/workspaces/<id>/prebuilt/` | stamps of builds that succeeded in a terminal: the files each depended on, with sizes and times (at most 32 per workspace) | the next build asks Cargo |
 | `~/.qrust/active/` | one file per running session | only while no QuickRust command runs |
 | `~/.qrust/cargo-runs/` | one empty file per QuickRust process that may be running a Cargo with QuickRust's Cargo home, named by its process id, and the `.lock` they are written under. A toolchain program QuickRust runs by its name (`rust-analyzer`, `rustfmt`, …) has none: a Cargo it runs is QuickRust's `cargo`, which has its own, so an editor's rust-analyzer does not keep Cargo's clean from running; a collection runs Cargo's clean only while none of them is running ([Collection](#collection)). A file whose process is gone holds nothing and is removed by the next command or collection. A command that cannot write its file stops before it runs Cargo. `.cleaning` is there while a collection runs Cargo's clean: when it began and which Cargo home it cleans ([Ending a collection](#ending-a-collection)) | only while no QuickRust command runs |
@@ -100,16 +100,32 @@ A collection that ends short of its goal (`unmet`) lists what it kept and why: `
 | Trigger | Collection |
 |---|---|
 | after every command, when the disk is below `cache.min-free` (counting what collections removed that the volume's snapshots keep), the cache above `cache.max-size` by the free space lost since the last count, or a day has passed since the last count; not within 15 minutes of a collection that could not get within the bounds. When the work in hand kept the cache above its size, the size counts only once the cache has lost a tenth of `cache.max-size` more free space, or the first of that work has left `cache.working-window` | `qrust gc --background`, detached, at the lowest priority, holding none of the command's standard input, output or error; nothing with `cache.gc = "off"`, and the collection stays due for the next command |
-| before a command, when the disk is below a quarter of `cache.min-free` (counted the same way) | in the command, for at most ten seconds, with a `NOTE`; Cargo's downloads are left alone |
+| before a command, when the disk is below a quarter of `cache.min-free` (counted the same way) | in the command, for at most ten seconds, with a `NOTE`; Cargo's downloads and the histories of workspaces that are gone are left alone |
 | `qrust gc` | now |
 
 `qrust cache status` shows the last count and recent collections; `qrust gc --dry-run` lists what a collection would remove.
+
+### Histories of workspaces that are gone
+
+Every collection except the one before a command on a nearly full disk also removes the history of workspaces that are gone, whatever room there is: each `~/.qrust/workspaces/<id>/` whose workspace's root folder no longer exists and that nothing has used for 7 days. This is longer than the 15 minutes a build directory waits, because a history cannot be made again.
+
+These stay:
+
+- the history of a workspace whose root folder exists, whatever is in it;
+- one whose root folder QuickRust cannot look at (no permission, a disk that fails);
+- one with a benchmark's journal in `restore/`, however old: it holds the only original of a source file that has the benchmark's edit in it ([Benchmarks](benchmarks.md)). If you no longer need that original, delete the store by hand;
+- `~/.qrust/workspaces/_none/`, for commands run outside a workspace.
+
+A workspace on a disk that is not mounted looks like one that is gone. Its history stays for 7 days after its last use. If a collection runs after that while the disk is still away, the history is lost. The workspace itself is not touched, and its next build starts a new history.
+
+`qrust gc` lists each as `workspace histories`, and `qrust gc --dry-run` lists what would go. Histories are not part of the cache: they do not count towards `cache.max-size`, and `qrust cache status` does not count them. The room they give back counts towards `cache.min-free` when they are on the cache's disk.
 
 ### Ending a collection
 
 A collection can be ended at any point, by a signal, by closing its terminal or by ending its process tree, and the cache stays sound:
 
 - Everything it removes from QuickRust's cache is renamed into `tmp/` first. What has not gone from its place is whole; what was left in `tmp/` goes at a later collection, once it is an hour old.
+- A history it removes is renamed into `~/.qrust/workspaces/.removing/` first. What was left there goes at the next collection.
 - `usage.json` and `gc-log.jsonl` are replaced whole. A collection ended before it wrote its count leaves the last count, so the collection is still due after the next command.
 - `gc.lock` and the lock in `~/.qrust/cargo-runs/` are released by the operating system when the process holding them ends.
 - Cargo's clean deletes a download file by file, and Cargo takes an extracted source or a checkout whose marker file is still there for whole. A collection writes `~/.qrust/cargo-runs/.cleaning` before it runs Cargo's clean and removes it once Cargo's clean has ended whole. Cargo's clean holds the lock in `~/.qrust/cargo-runs/` until it ends, even when the collection that started it ended first, and a command that would run Cargo waits for it. The next command that runs Cargo, or the next collection, finds `.cleaning` and first removes every download Cargo's clean may have begun to remove: an extracted source, a checkout, a git clone or an index, any directory of which changed since the clean began. Cargo downloads or extracts again what a build needs. When Cargo's clean fails, the collection does this itself.
