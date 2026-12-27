@@ -7,7 +7,7 @@ Questa guida mostra come compilare con QuickRust in un job di CI, conservare un 
 Fissa la release con cui compila il job e verifica l'archivio rispetto allo SHA-256 che il manifest delle release (`https://release.machinefabric.com/quickrust/manifest`) indica per esso:
 
 ```bash
-version=0.150.0
+version=<version>        # l'ultima release
 sha256=<the manifest's sha256 of qrust-$version-linux-x86_64.tar.gz>
 curl -fLO "https://release.machinefabric.com/quickrust/release/$version/qrust-$version-linux-x86_64.tar.gz"
 echo "$sha256  qrust-$version-linux-x86_64.tar.gz" | sha256sum -c

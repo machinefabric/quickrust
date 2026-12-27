@@ -49,13 +49,37 @@ https://release.machinefabric.com/quickrust/release/<version>/qrust-<version>-<p
 https://release.machinefabric.com/quickrust/release/<version>/qrust-<version>-windows-x86_64.zip
 ```
 
-with `<platform>` one of `darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64` (both Linux builds are static and run on any distribution), `freebsd-x86_64` (FreeBSD 14 and later) (a `.tar.gz` each) and `windows-x86_64` (a `.zip`). Download it, compare its SHA-256 with the manifest's, unpack it and run setup from it:
+with `<platform>` one of `darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64` (both Linux builds are static and run on any distribution), `freebsd-x86_64` (FreeBSD 14 and later) (a `.tar.gz` each) and `windows-x86_64` (a `.zip`). Download it, compare its SHA-256 with the manifest's, unpack it and run setup from it.
+
+On macOS (on an Intel Mac, `platform` is `darwin-x86_64`):
 
 ```bash
-version=0.150.0          # the release channel's latest version is in the manifest
-platform=linux-x86_64
+version=<version>
+platform=darwin-arm64
 curl -fLO "https://release.machinefabric.com/quickrust/release/$version/qrust-$version-$platform.tar.gz"
-sha256sum "qrust-$version-$platform.tar.gz"      # compare with the manifest's sha256 (macOS: shasum -a 256, FreeBSD: sha256)
+shasum -a 256 "qrust-$version-$platform.tar.gz"
+tar xzf "qrust-$version-$platform.tar.gz"
+quickrust/qrust setup
+```
+
+On Linux:
+
+```bash
+version=<version>        # the latest release
+platform=linux-x86_64    # linux-arm64 on ARM64
+curl -fLO "https://release.machinefabric.com/quickrust/release/$version/qrust-$version-$platform.tar.gz"
+sha256sum "qrust-$version-$platform.tar.gz"      # compare with the manifest's sha256
+tar xzf "qrust-$version-$platform.tar.gz"          # unpacks quickrust/
+quickrust/qrust setup
+```
+
+On FreeBSD:
+
+```bash
+version=<version>        # the latest release
+platform=freebsd-x86_64
+fetch "https://release.machinefabric.com/quickrust/release/$version/qrust-$version-$platform.tar.gz"
+sha256 "qrust-$version-$platform.tar.gz"      # compare with the manifest's sha256
 tar xzf "qrust-$version-$platform.tar.gz"          # unpacks quickrust/
 quickrust/qrust setup
 ```
@@ -63,7 +87,7 @@ quickrust/qrust setup
 On Windows (PowerShell):
 
 ```powershell
-$version = "0.150.0"
+$version = '<version>'   # the latest release
 Invoke-WebRequest "https://release.machinefabric.com/quickrust/release/$version/qrust-$version-windows-x86_64.zip" -OutFile qrust.zip
 (Get-FileHash qrust.zip -Algorithm SHA256).Hash      # compare with the manifest's sha256
 Expand-Archive qrust.zip -DestinationPath .          # unpacks quickrust\

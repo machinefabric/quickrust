@@ -7,7 +7,7 @@ This guide shows you how to build with QuickRust in a CI job, keep a report of e
 Pin the release a job builds with, and check the archive against the SHA-256 the release manifest (`https://release.machinefabric.com/quickrust/manifest`) gives for it:
 
 ```bash
-version=0.150.0
+version=<version>        # the latest release
 sha256=<the manifest's sha256 of qrust-$version-linux-x86_64.tar.gz>
 curl -fLO "https://release.machinefabric.com/quickrust/release/$version/qrust-$version-linux-x86_64.tar.gz"
 echo "$sha256  qrust-$version-linux-x86_64.tar.gz" | sha256sum -c
