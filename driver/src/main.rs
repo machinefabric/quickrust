@@ -61,6 +61,11 @@ use rustc_session::config::{OutFileName, OutputType};
 use rustc_structures::CrateType;
 #[cfg(not(qrust_rustc_ge_100))]
 use rustc_session::config::CrateType;
+// rustc 1.101 renamed the compiler's entry point.
+#[cfg(qrust_rustc_ge_101)]
+use rustc_driver::compiler_entrypoint;
+#[cfg(not(qrust_rustc_ge_101))]
+use rustc_driver::run_compiler as compiler_entrypoint;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -583,5 +588,5 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(unix))]
     let ready_fd = None;
     let mut callbacks = Callbacks { interface_hash: std::env::var_os(INTERFACE_HASH).is_some(), ready_fd };
-    rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(&rustc_driver::args::raw_args(&early), &mut callbacks))
+    rustc_driver::catch_with_exit_code(|| compiler_entrypoint(&rustc_driver::args::raw_args(&early), &mut callbacks))
 }

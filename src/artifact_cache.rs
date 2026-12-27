@@ -51,9 +51,10 @@ const FORMAT: &str = "qrust-artifact-cache-3";
 /// with the target triple (or a whole JSON target specification), then the hash. Metadata format
 /// 10 and older (rustc 1.99 and older) keep the crate hash there.
 const ROOT_HEADER_WINDOW: u64 = 64 * 1024;
-/// Metadata format 11 (rustc 1.100) keeps the crate hash at a fixed place in the file's header,
-/// after the positions of its hashed and unhashed roots (two 64-bit little-endian numbers).
-const HEADER_CRATE_HASH_FORMAT: u8 = 11;
+/// Metadata formats 11 (rustc 1.100) and 12 (rustc 1.101) keep the crate hash at a fixed place in
+/// the file's header, after the positions of its hashed and unhashed roots (two 64-bit
+/// little-endian numbers).
+const HEADER_CRATE_HASH_FORMATS: std::ops::RangeInclusive<u8> = 11..=12;
 const HEADER_CRATE_HASH_AT: usize = 24;
 
 /// One cacheable compilation, prepared before rustc runs.
@@ -310,11 +311,11 @@ fn interface_identity(artifact: &Path) -> Option<String> {
         return None;
     }
     let carried = match head[7] {
-        HEADER_CRATE_HASH_FORMAT => {
+        format if HEADER_CRATE_HASH_FORMATS.contains(&format) => {
             f.read_exact(&mut head[16..]).ok()?;
             head[HEADER_CRATE_HASH_AT..] == hash
         }
-        format if format < HEADER_CRATE_HASH_FORMAT => {
+        format if format < *HEADER_CRATE_HASH_FORMATS.start() => {
             let root = u64::from_le_bytes(head[8..16].try_into().ok()?);
             f.seek(SeekFrom::Start(root)).ok()?;
             let mut window = Vec::new();
@@ -980,13 +981,13 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    // TEST0350: Metadata of rustc 1.100 carries the interface hash in its header
+    // TEST0350: Metadata of rustc 1.100 and 1.101 carries the interface hash in its header
     #[test]
-    fn test0350_metadata_of_rustc_1_100_carries_the_interface_hash_in_its_header() {
+    fn test0350_metadata_of_rustc_1_100_and_1_101_carries_the_interface_hash_in_its_header() {
         let dir = std::env::temp_dir().join(format!("qrust-iface-{}", util::new_id()));
         fs::create_dir_all(&dir).unwrap();
         let svh: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
-        // Metadata format 11 as rustc 1.100 lays it out: header, the hashed and unhashed roots'
+        // Metadata formats 11 and 12 as rustc 1.100 and 1.101 lay them out: header, the hashed and unhashed roots'
         // positions, the crate hash, the compiler's version, …, the root (target triple, no hash).
         let header = |format: u8, hash: u128| {
             let mut rmeta = b"rust\0\0\0".to_vec();
@@ -1003,14 +1004,16 @@ mod tests {
         let path = dir.join("libdep-0123.rmeta");
         let record = dir.join("libdep-0123.qrust-svh");
         fs::write(&record, format!("{:032x}\n", svh)).unwrap();
-        fs::write(&path, header(11, svh)).unwrap();
-        assert_eq!(interface_identity(&path), Some(format!("{:032x}", svh)));
-        assert_eq!(interface_identity(&dir.join("libdep-0123.rlib")), Some(format!("{:032x}", svh)));
-        // The metadata's own hash is another one (rustc hashed the metadata itself, or another compilation wrote it).
-        fs::write(&path, header(11, svh ^ 1)).unwrap();
-        assert_eq!(interface_identity(&path), None);
+        for format in [11, 12] {
+            fs::write(&path, header(format, svh)).unwrap();
+            assert_eq!(interface_identity(&path), Some(format!("{:032x}", svh)), "format {}", format);
+            assert_eq!(interface_identity(&dir.join("libdep-0123.rlib")), Some(format!("{:032x}", svh)), "format {}", format);
+            // The metadata's own hash is another one (rustc hashed the metadata itself, or another compilation wrote it).
+            fs::write(&path, header(format, svh ^ 1)).unwrap();
+            assert_eq!(interface_identity(&path), None, "format {}", format);
+        }
         // Metadata of a format QuickRust does not know: its crate hash is nowhere QuickRust knows to look.
-        fs::write(&path, header(12, svh)).unwrap();
+        fs::write(&path, header(13, svh)).unwrap();
         assert_eq!(interface_identity(&path), None);
         // Cut short before the hash.
         fs::write(&path, &header(11, svh)[..30]).unwrap();

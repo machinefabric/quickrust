@@ -1313,10 +1313,9 @@ fn main() {
     }
 }
 
-// TEST0215: Early cutoff rebuilds what an edit can reach and links the edit
-#[test]
-fn test0215_early_cutoff_rebuilds_what_an_edit_can_reach_and_links_the_edit() {
-    let sb = Sandbox::new("cutoff");
+/// A workspace early cut-off applies to: `app` calls `mid`, which calls `base`. Its directory, and
+/// `base`'s source.
+fn cutoff_workspace(sb: &Sandbox) -> (std::path::PathBuf, std::path::PathBuf) {
     sb.file("w/Cargo.toml", "[workspace]\nmembers = [\"base\", \"mid\", \"app\"]\nresolver = \"2\"\n");
     sb.file("w/base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     let base = sb.file("w/base/src/lib.rs", "pub fn greeting() -> String {\n    format!(\"{}-{}\", \"hello\", 1)\n}\n\npub fn wrap<T: std::fmt::Display>(t: T) -> String {\n    format!(\"<{}>\", t)\n}\n");
@@ -1325,7 +1324,14 @@ fn test0215_early_cutoff_rebuilds_what_an_edit_can_reach_and_links_the_edit() {
     // The binary names only `mid`; `base` reaches it through `mid`.
     sb.file("w/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n");
     sb.file("w/app/src/main.rs", "fn main() {\n    println!(\"{}\", mid::message());\n}\n");
-    let w = sb.dir.join("w");
+    (sb.dir.join("w"), base)
+}
+
+// TEST0215: Early cutoff rebuilds what an edit can reach and links the edit
+#[test]
+fn test0215_early_cutoff_rebuilds_what_an_edit_can_reach_and_links_the_edit() {
+    let sb = Sandbox::new("cutoff");
+    let (w, base) = cutoff_workspace(&sb);
     build_driver(&sb, &w);
     // The binary links in a moment; by default such a unit is neither stored nor compiled apart.
     let cargo = || {
@@ -1379,6 +1385,34 @@ fn test0215_early_cutoff_rebuilds_what_an_edit_can_reach_and_links_the_edit() {
     fs::write(&base, text.replace("\"howdy\"", "\"hiya!\"")).unwrap();
     assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "hiya!-1 [2]\n");
     assert_eq!(links(&sb), vec![("app".to_string(), "objects kept".to_string())], "{:#?}", cache_details(&sb));
+}
+
+// TEST0373: The compiler driver builds for the current beta of Rust, and early cut-off cuts off there
+#[test]
+#[ignore = "about the next Rust release: run by name (CLAUDE.md, \"The compiler driver\")"]
+fn test0373_the_compiler_driver_builds_for_the_current_beta_and_cuts_off_there() {
+    use quickrust::toolchain::dist;
+    // By its date: a channel the shared store already knows names the beta it had then.
+    let url = dist::manifest_url(dist::UPSTREAM, "beta", None);
+    let (manifest, _) = dist::fetch(&quickrust::net::Client::new(), &url).unwrap().expect("Rust publishes a beta");
+    let (beta, release) = (format!("beta-{}", manifest.date()), manifest.version().to_string());
+    let sb = Sandbox::new("cutoff-beta");
+    let (w, base) = cutoff_workspace(&sb);
+    sb.file("w/rust-toolchain.toml", &format!("[toolchain]\nchannel = \"{beta}\"\n"));
+    let built = run(sb.qrust(&w).args(["driver", "build"]));
+    assert!(built.status.success(), "QuickRust's compiler driver does not build for Rust {release} ({beta}):\n{}", stderr(&built));
+    let cargo = || {
+        let mut c = sb.cargo(&w);
+        c.env("QRUST_EARLY_CUTOFF", "auto").env("QRUST_CACHE_ARTIFACTS_MIN_LINK_MS", "0");
+        c
+    };
+    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "hello-1 <2>\n");
+    assert!(early_exits(&sb) >= 3, "Rust {release}: outputs are not linked before rustc saves its incremental state: {}", early_exits(&sb));
+    // It builds, and yet nothing may be cut off: QuickRust has to find the interface hash in the
+    // metadata this release writes.
+    fs::write(&base, fs::read_to_string(&base).unwrap().replace("\"hello\"", "\"howdy\"")).unwrap();
+    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "howdy-1 <2>\n");
+    assert!(cache_results(&sb).contains(&("mid".to_string(), "hit".to_string())), "Rust {release}: an edit `mid` cannot see compiled it again: {:#?}", cache_details(&sb));
 }
 
 /// How many compilations of the latest instrumented run returned once their outputs were written.

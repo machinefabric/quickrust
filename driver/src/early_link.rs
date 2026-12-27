@@ -79,7 +79,12 @@ impl EarlyLink {
             let _ = std::fs::remove_file(&empty);
             return metadata;
         }
-        if !sess.opts.output_types.contains_key(&OutputType::Metadata) || !sess.opts.unstable_opts.embed_metadata || tcx.crate_types().contains(&CrateType::ProcMacro) {
+        // rustc 1.101 takes it from `-C embed-metadata` too, and embeds when neither says.
+        #[cfg(qrust_rustc_ge_101)]
+        let embeds = sess.embed_metadata();
+        #[cfg(not(qrust_rustc_ge_101))]
+        let embeds = sess.opts.unstable_opts.embed_metadata;
+        if !sess.opts.output_types.contains_key(&OutputType::Metadata) || !embeds || tcx.crate_types().contains(&CrateType::ProcMacro) {
             return None;
         }
         match outputs.path(OutputType::Metadata) {
@@ -197,12 +202,16 @@ impl CodegenBackend for EarlyLink {
     fn target_cpu(&self, sess: &Session) -> String {
         self.inner.target_cpu(sess)
     }
+    // rustc 1.101's LLVM backend prints these itself, when it joins code generation.
+    #[cfg(not(qrust_rustc_ge_101))]
     fn print_pass_timings(&self) {
         self.inner.print_pass_timings()
     }
+    #[cfg(not(qrust_rustc_ge_101))]
     fn print_statistics(&self) {
         self.inner.print_statistics()
     }
+    #[cfg(not(qrust_rustc_ge_101))]
     fn print_statistics_json(&self) -> String {
         self.inner.print_statistics_json()
     }

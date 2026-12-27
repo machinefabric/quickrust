@@ -26,6 +26,14 @@ QuickRust treats every `QRUST_*` variable it does not know as a configuration er
 
 `driver/` is linked against the toolchain's own `librustc_driver` (the `rustc-dev` component of exactly that release). rustc's internal interface changes between releases. When a release changes something the driver uses, add its minor version to `INTERFACE_BREAKS` in `src/driver.rs`; the driver code then uses `#[cfg(qrust_rustc_ge_<minor>)]`. When stable moves (every six weeks), install the new release through QuickRust (`qrust toolchain install 1.<n>.0 --component rustc-dev`) and build the driver for it (`qrust driver build --rustc "$(qrust toolchain which rustc --toolchain 1.<n>.0)"`). Then run the driver tests and `qrust-bench cutoff` against it. Never change a machine's default toolchain to do this.
 
+Rust's beta is the next stable, six weeks early, so ask it first. Before every QuickRust release, and when a new beta is out (the day stable moves), run
+
+```bash
+cargo test --test analysis -- --ignored test0373 --nocapture
+```
+
+It gets the current beta from the network, builds the driver for it, and shows an edit being cut off there. When the driver does not build, it fails with everything rustc said against it, by file and line; when the driver builds and nothing is cut off, it says so. A failure is work for the six weeks before that release is stable, not a reason to hold a QuickRust release: today's stable is what the other driver tests are about.
+
 A release can break QuickRust where the driver still builds. rustc must take the crate hash it writes into the metadata from the `crate_hash` query the driver overrides (from 1.100 the driver sets `-Zmetadata-crate-hash=no`). QuickRust must find that hash in the metadata, so `artifact_cache::interface_identity` knows each metadata format; a format it does not know confirms no interface hash, and early cut-off silently stops cutting off. Cargo's build-directory layout matters too: `inventory::script_run` and `inventory::unit_name` know both layouts, and the tests read the layout of the toolchain's Cargo through `Sandbox::layout`. So run the analysis and compat suites against the new release as well, with `QRUSTTEST_TOOLCHAINS` pointing at a store whose stable is that release.
 
 ## Measuring speed

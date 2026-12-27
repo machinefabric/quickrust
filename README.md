@@ -60,6 +60,9 @@ The [documentation](docs/README.md) has four parts:
 ```bash
 cargo test                      # unit tests, the compatibility corpus and the management-surface suite (real builds)
 cargo clippy --all-targets
+cargo test --test analysis -- --ignored test0373 --nocapture   # the compiler driver against Rust's current beta
 ```
+
+The last is run before every QuickRust release and when a new beta is out: it names what the next stable Rust, six weeks away, will break in QuickRust's compiler driver.
 
 The suites build with toolchains QuickRust installs into a store shared between runs (`QRUSTTEST_TOOLCHAINS`, default `~/.cache/qrust-test-toolchains`; the first run downloads them), and with crates from a registry served by the test itself. The documentation follows the four-part structure described in [docs/README.md](docs/README.md#how-this-documentation-is-written); output shown in it is copied from real runs.
