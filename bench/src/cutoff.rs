@@ -5,7 +5,7 @@
 //! or a macro call added in front of a statement, on the same line): (A) the
 //! workload is built, the edit applied and the workload built again with the same QuickRust state,
 //! as in a developer's loop; (B) the edited source is built from nothing with empty QuickRust state,
-//! at the same path. Every library, metadata file and executable must be byte-identical.
+//! at the same path, in a home at the same path. Every library, metadata file and executable must be byte-identical.
 //!
 //! An incremental loop runs alongside (its own target directory and QuickRust state, default settings):
 //! after each edit it builds, then appends a line to every source file the workload compiles and
@@ -266,7 +266,10 @@ pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Valu
             }
         };
         println!("\n{} @ {}", w.name, &w.rev[..w.rev.len().min(10)]);
-        let home_a = fresh_home("home-a");
+        // Both sides build in a QuickRust home at the same path, as they do in the same checkout and
+        // target directory: rustc writes where a registry crate's sources are into its metadata,
+        // and that is under the home. A's is moved aside while B builds.
+        let (home_a, home_aside) = (fresh_home("home"), base.join("home-a"));
         build(&home_a).unwrap_or_else(|e| fail(&format!("[{}] the workload does not build: {}", w.name, e)));
         let home_inc = fresh_home("home-incremental");
         build_incremental(&home_inc).unwrap_or_else(|e| fail(&format!("[{}] the workload does not build incrementally: {}", w.name, e)));
@@ -317,7 +320,8 @@ pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Valu
             let compiled: Vec<&str> = units.iter().filter(|(_, r)| r != "hit" && r != "relinked").map(|(n, _)| n.as_str()).collect();
             // B: the same source from nothing, at the same path.
             fs::rename(&target, &target_a).unwrap_or_else(|e| fail(&e.to_string()));
-            let home_b = fresh_home("home-b");
+            fs::rename(&home_a, &home_aside).unwrap_or_else(|e| fail(&e.to_string()));
+            let home_b = fresh_home("home");
             let b = build(&home_b);
             let (a_out, b_out) = (outputs(&target_a), outputs(&target));
             match &b {
@@ -338,7 +342,8 @@ pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Valu
                 }
             }
             let _ = fs::remove_dir_all(&target);
-            let _ = fs::remove_dir_all(&home_b);
+            fs::remove_dir_all(&home_b).unwrap_or_else(|e| fail(&format!("cannot remove {}: {}", home_b.display(), e)));
+            fs::rename(&home_aside, &home_a).unwrap_or_else(|e| fail(&e.to_string()));
             fs::rename(&target_a, &target).unwrap_or_else(|e| fail(&e.to_string()));
             fs::write(&path, &original).unwrap_or_else(|e| fail(&e.to_string()));
             let pass = differ.is_empty();
