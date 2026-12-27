@@ -56,12 +56,22 @@ impl Rng {
     }
 }
 
+/// Where Cargo 1.100 and later write the units under a profile's `build/`: the `out/` of each
+/// `build/<package>/<unit hash>/`, without the runs of build scripts (`run/`), whose `out/` is what
+/// the script generated. None with an older Cargo, whose units share `deps/` and whose `build/`
+/// is of build scripts alone.
+fn unit_dirs(build: &Path) -> Vec<PathBuf> {
+    let below = |d: PathBuf| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+    below(build.to_path_buf()).flat_map(below).filter(|u| u.join("fingerprint").is_dir() && !u.join("run").is_dir()).map(|u| u.join("out")).collect()
+}
+
 /// The workload's own sources that its build compiles: the inputs rustc's dep-info lists for
 /// its units, inside the checkout (registry sources are outside it), without tests, benches,
 /// examples and build scripts.
 fn compiled_sources(co: &Path, target: &Path) -> Vec<String> {
     let mut files = std::collections::BTreeSet::new();
-    for e in fs::read_dir(target.join("debug/deps")).into_iter().flatten().flatten() {
+    let dirs = std::iter::once(target.join("debug/deps")).chain(unit_dirs(&target.join("debug/build")));
+    for e in dirs.flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten()) {
         if e.path().extension().map_or(true, |x| x != "d") {
             continue;
         }
@@ -164,7 +174,7 @@ impl LiteralEdit {
 }
 
 /// The outputs to compare: libraries, metadata and executables, by path below the target
-/// directory (build scripts' own directories, incremental state and fingerprints aside).
+/// directory (what build scripts generated, incremental state and fingerprints aside).
 fn outputs(target: &Path) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
     let mut stack = vec![target.to_path_buf()];
@@ -174,8 +184,10 @@ fn outputs(target: &Path) -> BTreeMap<String, PathBuf> {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(md) = fs::symlink_metadata(&p) else { continue };
             if md.is_dir() {
-                if !matches!(name.as_str(), "build" | "incremental" | ".fingerprint") {
-                    stack.push(p);
+                match name.as_str() {
+                    "build" => stack.extend(unit_dirs(&p)),
+                    "incremental" | ".fingerprint" => {}
+                    _ => stack.push(p),
                 }
                 continue;
             }
@@ -311,6 +323,10 @@ pub fn gate(ctx: &Ctx, workloads: &[Workload], edits: usize, seed: u64) -> (Valu
             match &b {
                 Err(e) => differ.push(format!("the edited source does not build from nothing: {}", e)),
                 Ok(()) => {
+                    // A comparison without a single library would agree about nothing.
+                    if !b_out.keys().any(|rel| rel.ends_with(".rlib")) {
+                        fail(&format!("[{}] no library among the outputs of the build in {}: this Cargo writes them where the gate does not look", w.name, target.display()));
+                    }
                     for (rel, pb) in &b_out {
                         match a_out.get(rel) {
                             Some(pa) if fs::read(pa).ok() == fs::read(pb).ok() => {}
@@ -378,5 +394,38 @@ mod tests {
         let mut c: Vec<u32> = (0..50).collect();
         Rng(8).shuffle(&mut c);
         assert_ne!(a, c);
+    }
+
+    // TEST0375: What the units built is found in either of Cargo's layouts, build scripts and what they generated aside
+    #[test]
+    fn test0375_what_the_units_built_is_found_in_either_layout_of_cargo() {
+        let dir = std::env::temp_dir().join(format!("qrust-bench-layouts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let put = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        put("co/src/lib.rs", "");
+        // Before Cargo 1.100: `deps/`, and `build/<package>-<hash>/` for build scripts alone.
+        put("shared/debug/deps/liba-0123456789abcdef.rlib", "");
+        put("shared/debug/deps/liba-0123456789abcdef.rmeta", "");
+        put("shared/debug/deps/a-0123456789abcdef.d", "liba.rlib: src/lib.rs\n");
+        put("shared/debug/build/a-1111111111111111/out/libgenerated.rlib", "");
+        // From 1.100: a directory for each unit; a build script's run has `run/` beside its `out/`.
+        put("unit/debug/build/a/0123456789abcdef/fingerprint/lib-a", "");
+        put("unit/debug/build/a/0123456789abcdef/out/liba-0123456789abcdef.rlib", "");
+        put("unit/debug/build/a/0123456789abcdef/out/liba-0123456789abcdef.rmeta", "");
+        put("unit/debug/build/a/0123456789abcdef/out/a-0123456789abcdef.d", "liba.rlib: src/lib.rs\n");
+        put("unit/debug/build/a/1111111111111111/fingerprint/run-build-script-build-script-build", "");
+        put("unit/debug/build/a/1111111111111111/run/stdout", "");
+        put("unit/debug/build/a/1111111111111111/out/libgenerated.rlib", "");
+        let found = |target: &str| outputs(&dir.join(target)).into_keys().collect::<Vec<_>>();
+        assert_eq!(found("shared"), ["debug/deps/liba-0123456789abcdef.rlib", "debug/deps/liba-0123456789abcdef.rmeta"]);
+        assert_eq!(found("unit"), ["debug/build/a/0123456789abcdef/out/liba-0123456789abcdef.rlib", "debug/build/a/0123456789abcdef/out/liba-0123456789abcdef.rmeta"]);
+        for target in ["shared", "unit"] {
+            assert_eq!(compiled_sources(&dir.join("co"), &dir.join(target)), ["src/lib.rs"], "{}", target);
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 }
