@@ -1204,36 +1204,6 @@ fn test0212_fast_mode_applies_its_settings_unless_the_user_made_them() {
     assert!(yielded[0]["because"].as_str().unwrap().contains("Cargo.toml"), "{}", yielded[0]);
 }
 
-/// Every compile of the latest instrumented run with its cache result and the reason recorded
-/// for it, for assertion messages.
-fn cache_details(sb: &Sandbox) -> Vec<String> {
-    let s = sb.sessions().into_iter().rev().find(|s| s["instrumented"] == json!(true)).unwrap();
-    fs::read_dir(s["events_dir"].as_str().unwrap())
-        .unwrap()
-        .filter_map(|e| serde_json::from_slice::<Value>(&fs::read(e.unwrap().path()).ok()?).ok())
-        .filter(|ev| ev["kind"] == "compile")
-        .map(|ev| format!("{}: {}", ev["args"].as_array().unwrap().iter().skip_while(|a| *a != "--crate-name").nth(1).and_then(Value::as_str).unwrap_or("?"), ev["cache"]))
-        .collect()
-}
-
-/// Events of the latest instrumented run: (crate name, cache result).
-fn cache_results(sb: &Sandbox) -> Vec<(String, String)> {
-    let s = sb.sessions().into_iter().rev().find(|s| s["instrumented"] == json!(true)).unwrap();
-    let dir = std::path::PathBuf::from(s["events_dir"].as_str().unwrap());
-    let mut out: Vec<(String, String)> = fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| serde_json::from_slice::<Value>(&fs::read(e.unwrap().path()).ok()?).ok())
-        .filter(|ev| ev["kind"] == "compile")
-        .map(|ev| {
-            let args: Vec<String> = ev["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
-            let name = args.iter().position(|a| a == "--crate-name").map(|i| args[i + 1].clone()).unwrap_or_default();
-            (name, ev["cache"]["result"].as_str().unwrap_or("").to_string())
-        })
-        .collect();
-    out.sort();
-    out
-}
-
 // TEST0213: An output rewritten in place after it was stored is never restored
 #[test]
 fn test0213_an_output_rewritten_in_place_after_it_was_stored_is_never_restored() {
@@ -1311,20 +1281,6 @@ fn main() {
         }
         ok(sb.cargo(&app).arg("clean"));
     }
-}
-
-/// A workspace early cut-off applies to: `app` calls `mid`, which calls `base`. Its directory, and
-/// `base`'s source.
-fn cutoff_workspace(sb: &Sandbox) -> (std::path::PathBuf, std::path::PathBuf) {
-    sb.file("w/Cargo.toml", "[workspace]\nmembers = [\"base\", \"mid\", \"app\"]\nresolver = \"2\"\n");
-    sb.file("w/base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
-    let base = sb.file("w/base/src/lib.rs", "pub fn greeting() -> String {\n    format!(\"{}-{}\", \"hello\", 1)\n}\n\npub fn wrap<T: std::fmt::Display>(t: T) -> String {\n    format!(\"<{}>\", t)\n}\n");
-    sb.file("w/mid/Cargo.toml", "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbase = { path = \"../base\" }\n");
-    sb.file("w/mid/src/lib.rs", "pub fn message() -> String {\n    format!(\"{} {}\", base::greeting(), base::wrap(2))\n}\n");
-    // The binary names only `mid`; `base` reaches it through `mid`.
-    sb.file("w/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n");
-    sb.file("w/app/src/main.rs", "fn main() {\n    println!(\"{}\", mid::message());\n}\n");
-    (sb.dir.join("w"), base)
 }
 
 // TEST0215: Early cutoff rebuilds what an edit can reach and links the edit
@@ -2103,7 +2059,6 @@ fn test0227_fast_mode_links_with_wild_unless_a_linker_is_chosen() {
     ok(sb.cargo(&p).arg("build").env("QRUST_MODE", "compat"));
     assert_eq!(linked_by(&sb.target_dir(&p).join("debug/p")), "lld");
 }
-
 
 // TEST0228: Compatible versions of one crate from two sources are found in a real resolution
 #[test]

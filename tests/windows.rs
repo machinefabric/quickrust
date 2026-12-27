@@ -151,3 +151,38 @@ fn test0365_on_windows_a_collection_a_build_starts_behind_it_holds_nothing_the_b
         redirected_build_leaves_nothing_open(&sb, &p, round, command, commands, &each, &[&input, &out, &err]);
     }
 }
+
+// TEST0377: On Windows the compiler driver compiles what rustc compiles, and early cut-off cuts off
+#[test]
+fn test0377_on_windows_the_compiler_driver_compiles_what_rustc_compiles_and_early_cutoff_cuts_off() {
+    let sb = Sandbox::new("driver");
+    // Every library and its metadata byte for byte rustc's. The linker writes the time into the
+    // programs and the macro's DLL, and into what goes with them.
+    let ws = sb.workspace("ws");
+    let driver = build_driver(&sb, &ws);
+    let libraries = |compiler: &Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+        compiled_by(&sb, &ws, &compiler.display().to_string()).into_iter().filter(|(name, _)| name.ends_with(".rlib") || name.ends_with(".rmeta")).collect()
+    };
+    let (stock, ours) = (libraries(&sb.toolchain_dir(&ws).join("bin").join("rustc.exe")), libraries(&driver));
+    assert!(stock.len() >= 4, "{:?}", stock.keys());
+    assert_eq!(stock.keys().collect::<Vec<_>>(), ours.keys().collect::<Vec<_>>());
+    let differ: Vec<&String> = stock.iter().filter(|(k, v)| ours[*k] != **v).map(|(k, _)| k).collect();
+    assert!(differ.is_empty(), "outputs that differ from rustc's: {:?}", differ);
+
+    // An edit of a body `mid` cannot observe: `mid` is restored as it was, `base` is compiled, and
+    // the program says what the edit makes it say.
+    let (w, base) = cutoff_workspace(&sb);
+    let cargo = || {
+        let mut c = sb.cargo(&w);
+        c.env("QRUST_EARLY_CUTOFF", "auto");
+        c
+    };
+    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "hello-1 <2>\n");
+    assert!(cache_details(&sb).iter().all(|d| !d.contains("driver_failure")), "{:#?}", cache_details(&sb));
+    let text = fs::read_to_string(&base).unwrap();
+    fs::write(&base, text.replace("\"hello\"", "\"howdy\"")).unwrap();
+    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "howdy-1 <2>\n");
+    let results = cache_results(&sb);
+    assert!(results.contains(&("mid".to_string(), "hit".to_string())), "{:#?}", cache_details(&sb));
+    assert!(results.iter().any(|(n, r)| n == "base" && r != "hit"), "{:#?}", cache_details(&sb));
+}

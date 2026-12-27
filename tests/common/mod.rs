@@ -515,3 +515,63 @@ pub fn measure(cmd: &mut Command) -> (f64, u64, bool, Vec<u8>) {
     assert_eq!(unsafe { libc::wait4(pid, &mut status, 0, &mut usage) }, pid);
     (started.elapsed().as_secs_f64(), usage.ru_maxrss as u64 * 1024, libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, stdout)
 }
+
+/// What `compiler` makes of the workspace `ws`, built by the toolchain's own Cargo from nothing: each
+/// output of its units but the dep-info, by file name.
+pub fn compiled_by(sb: &Sandbox, ws: &Path, compiler: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let target = sb.target_dir(ws);
+    let _ = fs::remove_dir_all(&target);
+    ok(sb.upstream(ws).arg("build").env("RUSTC", compiler).env("CARGO_INCREMENTAL", "0"));
+    let mut out = std::collections::BTreeMap::new();
+    for f in sb.layout(ws).unit_outputs(&target.join("debug")) {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".d") {
+            assert!(out.insert(name, fs::read(&f).unwrap()).is_none(), "two units wrote {}", f.display());
+        }
+    }
+    out
+}
+
+/// Every compile of the latest instrumented run with its cache result and the reason recorded
+/// for it, for assertion messages.
+pub fn cache_details(sb: &Sandbox) -> Vec<String> {
+    let s = sb.sessions().into_iter().rev().find(|s| s["instrumented"] == true).unwrap();
+    fs::read_dir(s["events_dir"].as_str().unwrap())
+        .unwrap()
+        .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&fs::read(e.unwrap().path()).ok()?).ok())
+        .filter(|ev| ev["kind"] == "compile")
+        .map(|ev| format!("{}: {}", ev["args"].as_array().unwrap().iter().skip_while(|a| *a != "--crate-name").nth(1).and_then(serde_json::Value::as_str).unwrap_or("?"), ev["cache"]))
+        .collect()
+}
+
+/// Events of the latest instrumented run: (crate name, cache result).
+pub fn cache_results(sb: &Sandbox) -> Vec<(String, String)> {
+    let s = sb.sessions().into_iter().rev().find(|s| s["instrumented"] == true).unwrap();
+    let dir = PathBuf::from(s["events_dir"].as_str().unwrap());
+    let mut out: Vec<(String, String)> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&fs::read(e.unwrap().path()).ok()?).ok())
+        .filter(|ev| ev["kind"] == "compile")
+        .map(|ev| {
+            let args: Vec<String> = ev["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+            let name = args.iter().position(|a| a == "--crate-name").map(|i| args[i + 1].clone()).unwrap_or_default();
+            (name, ev["cache"]["result"].as_str().unwrap_or("").to_string())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A workspace early cut-off applies to: `app` calls `mid`, which calls `base`. Its directory, and
+/// `base`'s source.
+pub fn cutoff_workspace(sb: &Sandbox) -> (PathBuf, PathBuf) {
+    sb.file("w/Cargo.toml", "[workspace]\nmembers = [\"base\", \"mid\", \"app\"]\nresolver = \"2\"\n");
+    sb.file("w/base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let base = sb.file("w/base/src/lib.rs", "pub fn greeting() -> String {\n    format!(\"{}-{}\", \"hello\", 1)\n}\n\npub fn wrap<T: std::fmt::Display>(t: T) -> String {\n    format!(\"<{}>\", t)\n}\n");
+    sb.file("w/mid/Cargo.toml", "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbase = { path = \"../base\" }\n");
+    sb.file("w/mid/src/lib.rs", "pub fn message() -> String {\n    format!(\"{} {}\", base::greeting(), base::wrap(2))\n}\n");
+    // The binary names only `mid`; `base` reaches it through `mid`.
+    sb.file("w/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n");
+    sb.file("w/app/src/main.rs", "fn main() {\n    println!(\"{}\", mid::message());\n}\n");
+    (sb.dir.join("w"), base)
+}

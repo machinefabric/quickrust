@@ -1338,19 +1338,7 @@ fn test0276_quickrusts_compiler_driver_builds_byte_for_byte_what_rustc_builds() 
     let driver = driver.to_string_lossy().into_owned();
     // The compiler the driver was built for: the toolchain QuickRust uses here.
     let rustc = sb.toolchain_dir(&ws).join("bin/rustc").display().to_string();
-    let outputs = |compiler: &str| -> std::collections::BTreeMap<String, Vec<u8>> {
-        let target = sb.target_dir(&ws);
-        let _ = fs::remove_dir_all(&target);
-        ok(sb.upstream(&ws).arg("build").env("RUSTC", compiler).env("CARGO_INCREMENTAL", "0"));
-        let mut out = std::collections::BTreeMap::new();
-        for f in sb.layout(&ws).unit_outputs(&target.join("debug")) {
-            let name = f.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".d") {
-                assert!(out.insert(name, fs::read(&f).unwrap()).is_none(), "two units wrote {}", f.display());
-            }
-        }
-        out
-    };
+    let outputs = |compiler: &str| compiled_by(&sb, &ws, compiler);
     let (stock, ours) = (outputs(&rustc), outputs(&driver));
     assert!(stock.len() >= 4, "{:?}", stock.keys());
     assert_eq!(stock.keys().collect::<Vec<_>>(), ours.keys().collect::<Vec<_>>());
