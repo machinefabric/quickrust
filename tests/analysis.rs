@@ -1742,6 +1742,54 @@ fn test0359_a_build_that_compiles_with_the_compiler_driver_gets_it_first_says_wh
     ok(sb.qrust(&p).args(["toolchain", "unlink", &nodev]));
 }
 
+// TEST0374: A Rust whose crate metadata QuickRust does not know is said once, and compiles with its own rustc
+#[test]
+#[cfg(unix)]
+fn test0374_a_rust_whose_crate_metadata_quickrust_does_not_know_is_said_once_and_compiles_with_its_own_rustc() {
+    let sb = Sandbox::new("driver-metadata-format");
+    let p = sb.package("p", "p");
+    let real = sb.toolchain_dir(&p);
+    // The suite's toolchain, but its Cargo gives QuickRust, for its driver, one that names itself as
+    // that compiler and writes the interface hash into metadata of a format there is not (255).
+    let tc = toolchain_without_rustc_dev(&sb, &p, &sb.dir.join("a/next"));
+    let mut components = fs::read_to_string(tc.join("lib/rustlib/components")).unwrap();
+    components.push_str("rustc-dev\n");
+    fs::write(tc.join("lib/rustlib/components"), components).unwrap();
+    let driver = sb.file(
+        "a/driver",
+        &format!(
+            r#"#!/bin/sh
+[ "$1" = -vV ] && exec '{rustc}' -vV
+while [ $# -gt 0 ]; do [ "$1" = --out-dir ] && out="$2"; shift; done
+printf 'rust\000\000\000\377\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$out/libprobe.rmeta"
+echo 00000000000000000000000000000001 > "$out/libprobe.qrust-svh"
+"#,
+            rustc = tc.join("bin/rustc").display()
+        ),
+    );
+    make_executable(&driver);
+    fs::remove_file(tc.join("bin/cargo")).unwrap();
+    let cargo = sb.file("a/next/bin/cargo", &format!("#!/bin/sh\ncase \"$PWD\" in\n*/drivers/build-*) mkdir -p target/release && exec cp '{}' target/release/qrust-rustc-driver ;;\nesac\nexec '{}' \"$@\"\n", driver.display(), real.join("bin/cargo").display()));
+    make_executable(&cargo);
+    let next = link_name(&sb, "next");
+    ok(sb.qrust(&p).args(["toolchain", "link", &next]).arg(&tc));
+    let build = || stderr(&ok(sb.cargo(&p).args([&format!("+{}", next), "build"]).env("QRUST_EARLY_CUTOFF", "auto").env("QRUST_CACHE_GC", "off")));
+
+    let first = build();
+    assert!(first.contains("WARN QuickRust's compiler driver could not be built for Rust 1.") && first.contains(" (next), so builds with it have no early cut-off: this Rust writes crate metadata in format 255, and this QuickRust knows formats up to "), "{}", first);
+    let s = sb.sessions().into_iter().rev().find(|s| s["instrumented"] == json!(true)).unwrap();
+    let compiled: Vec<Value> = fs::read_dir(s["events_dir"].as_str().unwrap()).unwrap().filter_map(|e| serde_json::from_slice::<Value>(&fs::read(e.unwrap().path()).ok()?).ok()).filter(|ev| ev["kind"] == "compile").collect();
+    assert!(!compiled.is_empty() && compiled.iter().all(|ev| ev["driver"].is_null()), "the stock compiler: {:#?}", compiled.iter().map(|ev| &ev["driver"]).collect::<Vec<_>>());
+    // Said once: the next build names the toolchain in a note, and where to read why.
+    let lib = p.join("src/lib.rs");
+    fs::write(&lib, fs::read_to_string(&lib).unwrap().replace("x + y", "y + x")).unwrap();
+    let second = build();
+    assert!(!second.contains("WARN QuickRust's compiler driver") && !second.contains("format 255") && second.contains(" (next), so this build has no early cut-off: `qrust driver status` says why"), "{}", second);
+    let status = stdout(&ok(sb.qrust(&p).args(["driver", "status", "--rustc"]).arg(tc.join("bin/rustc"))));
+    assert!(status.contains("crate metadata in format 255"), "{}", status);
+    ok(sb.qrust(&p).args(["toolchain", "unlink", &next]));
+}
+
 // TEST0360: A driver that could not be built is not tried again for that toolchain and QuickRust, wherever the toolchain is
 #[test]
 #[cfg(unix)]

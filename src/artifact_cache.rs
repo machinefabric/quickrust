@@ -288,13 +288,31 @@ impl MirInlining {
     }
 }
 
+/// Whether QuickRust finds, in the metadata at `rmeta`, the interface hash its compiler driver
+/// recorded beside it; why not, when it does not. Asked once of every driver built
+/// (`driver::obtain`): where the hash is not found, no edit is ever cut off.
+pub fn confirm_interface_hash(rmeta: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    fs::File::open(rmeta).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| format!("cannot read the crate metadata this Rust writes ({}): {}", rmeta.display(), e))?;
+    let newest = *HEADER_CRATE_HASH_FORMATS.end();
+    if head[..7] == *b"rust\0\0\0" && head[7] > newest {
+        return Err(format!("this Rust writes crate metadata in format {}, and this QuickRust knows formats up to {}", head[7], newest));
+    }
+    match interface_identity(rmeta) {
+        Some(_) => Ok(()),
+        None => Err("the crate metadata this Rust writes does not carry the interface hash the driver gives it".to_string()),
+    }
+}
+
 /// The interface hash of the crate whose metadata is at `artifact` (its `.rmeta`, or its `.rlib`
 /// through the metadata written beside it), as QuickRust's compiler driver recorded it next to the
 /// metadata (`lib<crate><extra>.qrust-svh`), when that metadata carries it. The metadata is what
 /// dependents compile against, so the record counts only if the metadata itself names the same
 /// crate hash where its format keeps it: a record left by an earlier compilation, or a metadata
 /// file written by another compiler since, is not this crate's interface. Neither is metadata of
-/// a format newer than QuickRust knows, whose crate hash it cannot find.
+/// a format newer than QuickRust knows, whose crate hash it cannot find (no driver is used with a
+/// compiler that writes one: `confirm_interface_hash`).
 fn interface_identity(artifact: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let name = artifact.file_name()?.to_str()?;
@@ -1015,6 +1033,12 @@ mod tests {
         // Metadata of a format QuickRust does not know: its crate hash is nowhere QuickRust knows to look.
         fs::write(&path, header(13, svh)).unwrap();
         assert_eq!(interface_identity(&path), None);
+        assert_eq!(confirm_interface_hash(&path).unwrap_err(), "this Rust writes crate metadata in format 13, and this QuickRust knows formats up to 12");
+        // One it knows, with the hash and with another.
+        fs::write(&path, header(12, svh)).unwrap();
+        assert_eq!(confirm_interface_hash(&path), Ok(()));
+        fs::write(&path, header(12, svh ^ 1)).unwrap();
+        assert!(confirm_interface_hash(&path).unwrap_err().contains("does not carry the interface hash"));
         // Cut short before the hash.
         fs::write(&path, &header(11, svh)[..30]).unwrap();
         assert_eq!(interface_identity(&path), None);

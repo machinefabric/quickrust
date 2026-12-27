@@ -4,8 +4,9 @@
 //!
 //! The compiler's internal API differs between releases, so the driver is built for each
 //! toolchain, against that toolchain's `rustc-dev` component, and only used once it reports
-//! exactly the compiler's own `rustc -vV`. It lives in `~/.qrust/cache/drivers/<key>/`, the key naming
-//! the compiler (commit, host), its toolchain and the driver's source.
+//! exactly the compiler's own `rustc -vV` and QuickRust finds the interface hash it writes. It
+//! lives in `~/.qrust/cache/drivers/<key>/`, the key naming the compiler (commit, host), its
+//! toolchain and the driver's source.
 //!
 //! Only a build that compiles with it builds it, and that build says how it went. A toolchain the
 //! driver cannot be built for keeps the stock compiler, and the reason is recorded in
@@ -333,12 +334,37 @@ fn build_locked(rustc: &Path, vv: &str, target: &Path) -> Result<PathBuf, String
         let _ = fs::remove_dir_all(&work);
         return Err(format!("the driver built for {} does not report the compiler's own `rustc -vV`", name));
     }
+    if let Err(e) = confirm(&built, rustc, &work) {
+        let _ = fs::remove_dir_all(&work);
+        return Err(e);
+    }
     let exe = target.join(format!("{}{}", BINARY, std::env::consts::EXE_SUFFIX));
     fs::create_dir_all(target).map_err(|e| e.to_string())?;
     let staged = target.join(format!(".{}.{}", BINARY, std::process::id()));
     fs::copy(&built, &staged).and_then(|_| fs::rename(&staged, &exe)).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&work);
     Ok(exe)
+}
+
+/// Compiles a crate with the driver at `exe` and finds its interface hash in the metadata, as builds
+/// have to: a driver whose hash QuickRust cannot find would cut nothing off, and no build would
+/// say so.
+fn confirm(exe: &Path, rustc: &Path, work: &Path) -> Result<(), String> {
+    let source = work.join("probe.rs");
+    fs::write(&source, "pub fn probe() {}\n").map_err(|e| format!("cannot write {}: {}", source.display(), e))?;
+    let out = run_against(exe, rustc)
+        .args(["--crate-name", "probe", "--crate-type", "lib", "--emit", "metadata", "--out-dir"])
+        .arg(work)
+        .arg(&source)
+        .current_dir(work)
+        .env(ENV_INTERFACE_HASH, "1")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run the driver: {}", e))?;
+    if !out.status.success() {
+        return Err(format!("the driver does not compile a crate ({}):\n{}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    crate::artifact_cache::confirm_interface_hash(&work.join("libprobe.rmeta"))
 }
 
 /// The driver at `exe`, run as the compiler at `rustc` is run: with that toolchain's libraries
