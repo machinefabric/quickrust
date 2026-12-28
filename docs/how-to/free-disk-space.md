@@ -39,10 +39,10 @@ Each removal is listed with why it went; if the collection could not get the cac
      removed 4.5 MiB    build directories  /home/me/.qrust/cache/builds/app-aa6b388726e8cac5 (the bounds needed room, and nothing had used it for 2 days)
      kept    4.5 MiB    build directories  /home/me/.qrust/cache/builds/srv-3c1d8e0b7a924f61 (process 799375 (sleep) works in /home/me/src/srv/src, in its workspace's checkout /home/me/src/srv)
      kept    4.5 MiB    build directories  /home/me/.qrust/cache/builds/tool-f5025e19e2918129 (the work in hand: used 2 hours ago, within the 8 hours of cache.working-window)
-OK   Freed 4.5 MiB: QuickRust's cache 13.5 MiB -> 9.0 MiB (at most 5.0 MiB; keeps 2.0 GiB of the disk free, 6.6 GiB free now), short of its goal: 2 kept, in use or within the working window [7ms]
+OK   Freed 4.5 MiB: QuickRust's cache 13.5 MiB -> 9.0 MiB (at most 5.0 MiB; keeps 2.0 GiB of the disk free, 6.6 GiB free now), short of its goal: 2 kept [7ms]
 ```
 
-A collection takes first what frees the most for how long it has gone unused: a large build directory nobody has built in for hours goes before a small one used half an hour ago. It never removes anything used in the last 15 minutes, nor a build directory that a running command or Cargo holds, that a running program was started from, or that a process works in: in the directory itself, or anywhere in its workspace's checkout (a shell, an editor or an agent's session open there). Nor does it remove the work in hand to keep the cache under its size: a build directory whose workspace is still there and that was built in within the last 8 hours stays until the disk runs short of free space or you ask for the room with `qrust gc --to` (see [Leave room for builds that run at once](#leave-room-for-builds-that-run-at-once)). If it frees less than you expected, the `kept` lines say what holds each directory; end those processes, or run it again when those builds have finished. The rule in full is in [Files and directories](../reference/files.md#collection).
+A collection takes first what frees the most for how long it has gone unused: a large build directory nobody has built in for hours goes before a small one used half an hour ago. It never removes anything used in the last 15 minutes, nor a build directory that a running command or Cargo holds, that a running program was started from, or that a process works in: in the directory itself, or anywhere in its workspace's checkout (a shell, an editor or an agent's session open there). Nor does it remove the work in hand to keep the cache under its size: a build directory whose workspace is still there and that was built in within the last 8 hours stays until the disk runs short of free space or you ask for the room with `qrust gc --to` (see [Leave room for builds that run at once](#leave-room-for-builds-that-run-at-once)). The crates used within those 8 hours stay as long. If it frees less than you expected, the `kept` lines say what holds each directory; end those processes, or run it again when those builds have finished. The rule in full is in [Files and directories](../reference/files.md#collection).
 
 When a collection has removed a workspace's build directory, the next QuickRust command in that workspace says so, once:
 
@@ -78,7 +78,7 @@ On a machine where several workspaces build at once, such as a build server runn
    working-window = "24h"
    ```
 
-   It takes `off` or a length of time with its unit (`90m`, `8h`). `working-window = "off"` puts every build directory back under `cache.max-size`.
+   It takes `off` or a length of time with its unit (`90m`, `8h`). `working-window = "off"` puts every build directory, and the crates, back under `cache.max-size`.
 
 ## Keep a script's builds from starting a collection
 

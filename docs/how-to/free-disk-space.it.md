@@ -39,10 +39,10 @@ Ogni rimozione viene elencata con il suo motivo; se la pulizia non è riuscita a
      removed 4.5 MiB    build directories  /home/me/.qrust/cache/builds/app-aa6b388726e8cac5 (the bounds needed room, and nothing had used it for 2 days)
      kept    4.5 MiB    build directories  /home/me/.qrust/cache/builds/srv-3c1d8e0b7a924f61 (process 799375 (sleep) works in /home/me/src/srv/src, in its workspace's checkout /home/me/src/srv)
      kept    4.5 MiB    build directories  /home/me/.qrust/cache/builds/tool-f5025e19e2918129 (the work in hand: used 2 hours ago, within the 8 hours of cache.working-window)
-OK   Freed 4.5 MiB: QuickRust's cache 13.5 MiB -> 9.0 MiB (at most 5.0 MiB; keeps 2.0 GiB of the disk free, 6.6 GiB free now), short of its goal: 2 kept, in use or within the working window [7ms]
+OK   Freed 4.5 MiB: QuickRust's cache 13.5 MiB -> 9.0 MiB (at most 5.0 MiB; keeps 2.0 GiB of the disk free, 6.6 GiB free now), short of its goal: 2 kept [7ms]
 ```
 
-Una pulizia prende per primo ciò che libera di più per quanto a lungo è rimasto inutilizzato: una directory di build grande in cui nessuno compila da ore va prima di una piccola usata mezz'ora fa. Non rimuove mai nulla che sia stato usato negli ultimi 15 minuti, né una directory di build occupata da un comando in esecuzione o da Cargo, da cui è stato avviato un programma in esecuzione, o in cui lavora un processo: nella directory stessa, o in qualsiasi punto del checkout del suo workspace (una shell, un editor o la sessione di un agente aperti lì). Né rimuove il lavoro in corso per tenere la cache sotto la sua dimensione: una directory di build il cui workspace esiste ancora e in cui si è compilato nelle ultime 8 ore resta finché il disco non resta a corto di spazio libero o finché non chiedi lo spazio con `qrust gc --to` (vedi [Lascia spazio alle build che girano insieme](#leave-room-for-builds-that-run-at-once)). Se libera meno di quanto ti aspettavi, le righe `kept` dicono che cosa tiene ciascuna directory; termina quei processi, o eseguila di nuovo quando quelle build sono terminate. La regola completa è in [File e directory](../reference/files.md#collection).
+Una pulizia prende per primo ciò che libera di più per quanto a lungo è rimasto inutilizzato: una directory di build grande in cui nessuno compila da ore va prima di una piccola usata mezz'ora fa. Non rimuove mai nulla che sia stato usato negli ultimi 15 minuti, né una directory di build occupata da un comando in esecuzione o da Cargo, da cui è stato avviato un programma in esecuzione, o in cui lavora un processo: nella directory stessa, o in qualsiasi punto del checkout del suo workspace (una shell, un editor o la sessione di un agente aperti lì). Né rimuove il lavoro in corso per tenere la cache sotto la sua dimensione: una directory di build il cui workspace esiste ancora e in cui si è compilato nelle ultime 8 ore resta finché il disco non resta a corto di spazio libero o finché non chiedi lo spazio con `qrust gc --to` (vedi [Lascia spazio alle build che girano insieme](#leave-room-for-builds-that-run-at-once)). I crate usati in quelle 8 ore restano altrettanto a lungo. Se libera meno di quanto ti aspettavi, le righe `kept` dicono che cosa tiene ciascuna directory; termina quei processi, o eseguila di nuovo quando quelle build sono terminate. La regola completa è in [File e directory](../reference/files.md#collection).
 
 Quando una pulizia ha rimosso la directory di build di un workspace, il comando successivo di QuickRust in quel workspace lo dice, una volta:
 
@@ -78,7 +78,7 @@ Su una macchina dove più workspace compilano insieme, come un server di build c
    working-window = "24h"
    ```
 
-   Accetta `off` oppure una durata con la sua unità (`90m`, `8h`). `working-window = "off"` rimette ogni directory di build sotto `cache.max-size`.
+   Accetta `off` oppure una durata con la sua unità (`90m`, `8h`). `working-window = "off"` rimette ogni directory di build, e i crate, sotto `cache.max-size`.
 
 ## Impedisci alle build di uno script di avviare una raccolta {#keep-a-scripts-builds-from-starting-a-collection}
 

@@ -16,11 +16,17 @@
 //! 3. crates and git checkouts downloaded into QuickRust's Cargo home: Cargo removes them itself
 //!    (`cargo -Zgc clean gc`, which knows when each was last used and waits for builds reading
 //!    them), unused for its usual ages at every collection, and, while the bounds are still
-//!    exceeded, those unused for a month, a week, a day, an hour, 15 minutes in turn. They come
-//!    last: they need the network to come back. Cargo's clean runs only while no Cargo that
-//!    QuickRust started is running (see `CargoRuns`): it deletes the tracker rows of registries
-//!    it does not find in the Cargo home, such as a packaging run's temporary one, and a running
-//!    Cargo that holds such a row's id panics at its next save.
+//!    exceeded, those unused for a month, a week, a day, and at last for the working window
+//!    (`cache.working-window`). What was used within the window is the work in hand, as a build
+//!    directory is: it goes only for the disk's free space or the size `qrust gc --to` asks for,
+//!    unused for an hour, then 15 minutes. And they go for room only where that is worth
+//!    downloading them again: where all that may go is at least a tenth of the room still needed
+//!    (`WORTH_DOWNLOADING_AGAIN`). When build directories in use hold the cache far above its
+//!    size, removing the crates would leave it there and only have the next build fetch them, or
+//!    fail without the network. They come last: they need the network to come back. Cargo's clean
+//!    runs only while no Cargo that QuickRust started is running (see `CargoRuns`): it deletes the
+//!    tracker rows of registries it does not find in the Cargo home, such as a packaging run's
+//!    temporary one, and a running Cargo that holds such a row's id panics at its next save.
 //!
 //! A collection goes by its own count of what it frees, never by measuring the disk again while
 //! it runs: other processes write to the disk meanwhile, and a snapshot keeps the blocks of every
@@ -693,12 +699,16 @@ pub fn done_running_cargo() {
 }
 
 /// When the bounds need room from Cargo's downloads: what was used longer ago than each of these
-/// is removed in turn, until there is enough. The last is the protection window: like the rest
+/// is removed in turn, until there is enough; those shorter than the working window only for what
+/// the window yields to (`collect_downloads`). The last is the protection window: like the rest
 /// of the cache, nothing used in it is removed (a size limit would let Cargo remove the crates a
 /// build has just extracted, and the next build would extract them again).
 const CARGO_AGES: &[(&str, u64)] = &[("30 days", 30 * DAY_NS), ("7 days", 7 * DAY_NS), ("1 day", DAY_NS), ("1 hour", DAY_NS / 24), ("15 minutes", PROTECTED_NS)];
 /// The shortest of Cargo's own ages (`gc.auto`: sources and checkouts unused for a month).
 const CARGO_OWN_AGE_NS: u64 = 30 * DAY_NS;
+/// Cargo's downloads go for room only where they give at least one part in this many of what the
+/// bounds still need: less brings the cache no nearer to them, and each download is fetched again.
+const WORTH_DOWNLOADING_AGAIN: u64 = 10;
 
 /// When the oldest of Cargo's downloads came: a `.crate`, an extracted source, a git clone or
 /// checkout, by the time its file was made. Nothing was last used before it was downloaded, so
@@ -922,11 +932,11 @@ impl std::fmt::Display for Why {
 }
 
 /// What a collection kept that the bounds would have taken: a build directory or program source
-/// by itself, other kinds counted together by reason.
+/// by itself, Cargo's downloads as one, other kinds counted together by reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Left {
     pub kind: Kind,
-    /// A build directory's or source's path; none for a group.
+    /// A build directory's or source's path, the Cargo home of the downloads; none for a group.
     pub path: Option<PathBuf>,
     pub count: u64,
     pub bytes: u64,
@@ -1384,8 +1394,9 @@ fn collect_on(cache: &Path, downloads: Option<&Downloads>, histories: Option<&Pa
             Err(e) => out.failed = Some(e),
         }
     }
-    // 3: Cargo's downloads, by its ages, and down to what the bounds leave if still needed; only
-    // while no Cargo QuickRust started runs (see `CargoRuns`).
+    // 3: Cargo's downloads, by its ages, and for what the bounds still need where they give room
+    // worth it, the work in hand's last; only while no Cargo QuickRust started runs (see
+    // `CargoRuns`).
     if let (Some(d), None, None) = (downloads, deadline, &out.failed) {
         match d.runs.idle() {
             Err(e) => out.failed = Some(format!("Cargo's downloads were not collected: {}", e)),
@@ -1400,7 +1411,7 @@ fn collect_on(cache: &Path, downloads: Option<&Downloads>, histories: Option<&Pa
                         // Cargo's home stays in QuickRust's home when the cache moves to another disk:
                         // its downloads count towards the cache's size, and free none of that disk.
                         let frees_disk = same_volume(cache, &d.cargo_home);
-                        let (freed, summary, cargo_failed) = collect_downloads(d, &idle, registry_before + git_before, &goal, total, available, frees_disk, now, dry_run);
+                        let Cleaned { freed, summary, left, failed: cargo_failed } = collect_downloads(d, &idle, registry_before + git_before, &goal, &working_goal, policy.working_window_ns, total, available, frees_disk, now, dry_run);
                         total = total.saturating_sub(freed);
                         if frees_disk {
                             available = available.saturating_add(freed);
@@ -1408,6 +1419,7 @@ fn collect_on(cache: &Path, downloads: Option<&Downloads>, histories: Option<&Pa
                         if freed > 0 {
                             out.removed.push(Removal { kind: Kind::Registry, path: d.cargo_home.clone(), bytes: freed, why: Why::Cargo(summary) });
                         }
+                        out.left.extend(left);
                         out.failed = cargo_failed;
                         // A Cargo that failed may have stopped part way through a download: what
                         // it began is removed now. One that ended whole leaves nothing to finish.
@@ -1526,42 +1538,98 @@ fn same_volume(a: &Path, b: &Path) -> bool {
     matches!((util::file_identity(a), util::file_identity(b)), (Some((x, _)), Some((y, _))) if x == y)
 }
 
+/// What Cargo's collection of its downloads did.
+struct Cleaned {
+    freed: u64,
+    /// Cargo's last summary.
+    summary: String,
+    /// The downloads that stay though the bounds still need room, and why.
+    left: Option<Left>,
+    /// Why it stopped, if Cargo failed.
+    failed: Option<String>,
+}
+
 /// Cargo's collection of the downloads of `d`, which held `before` bytes: by Cargo's own ages,
-/// then by each of CARGO_AGES while the bounds need room, with the cache at `total` and the disk's
-/// free space at `available` (a dry run goes by what Cargo says it would remove); none that cannot
-/// remove anything. What it removes adds to the disk's free space only when `frees_disk` (the
-/// downloads are on the cache's disk). Each Cargo holds `lock`, `CargoRuns`' lock the collection
-/// holds, until it ends. What it freed, Cargo's last summary, and why it stopped if Cargo failed.
+/// then by shorter ones while the bounds need room, with the cache at `total` and the disk's free
+/// space at `available` (a dry run goes by what Cargo says it would remove); none that cannot
+/// remove anything. Down to the working window (`window_ns`) for `goal`; what was used within it,
+/// the work in hand, only for `working_goal`. For neither unless all that may go for it is worth
+/// downloading again (`WORTH_DOWNLOADING_AGAIN`). What it removes adds to the disk's free space
+/// only when `frees_disk` (the downloads are on the cache's disk). Each Cargo holds `lock`,
+/// `CargoRuns`' lock the collection holds, until it ends.
 #[allow(clippy::too_many_arguments)]
-fn collect_downloads(d: &Downloads, lock: &util::ExclusiveLock, before: u64, goal: &Goal, total: u64, available: u64, frees_disk: bool, now: u64, dry_run: bool) -> (u64, String, Option<String>) {
+fn collect_downloads(d: &Downloads, lock: &util::ExclusiveLock, before: u64, goal: &Goal, working_goal: &Goal, window_ns: u64, total: u64, available: u64, frees_disk: bool, now: u64, dry_run: bool) -> Cleaned {
     let measured = |d: &Downloads| {
         let (r, g) = download_bytes(d);
         r + g
     };
     let oldest = oldest_download_ns(d);
     let may_remove = |age_ns: u64| oldest.is_some_and(|o| o + age_ns < now);
-    let (mut summary, mut after) = (String::new(), before);
-    let ages = std::iter::once((None, CARGO_OWN_AGE_NS)).chain(CARGO_AGES.iter().map(|&(age, age_ns)| (Some(age), age_ns)));
-    for (age, age_ns) in ages {
-        let freed = before.saturating_sub(after);
-        let needed = still_needed(goal, total, available, freed, frees_disk);
-        // Cargo's own ages apply at every collection; the shorter ones only while needed.
-        if age.is_some() && needed == 0 {
-            break;
+    let mut done = Cleaned { freed: 0, summary: String::new(), left: None, failed: None };
+    // One clean by `age`; whether Cargo did it. What it removed before it failed is counted.
+    let clean = |done: &mut Cleaned, age: Option<&str>| match cargo_gc(d, lock, age, dry_run) {
+        Ok((summary, would)) => {
+            done.summary = summary;
+            done.freed = if dry_run { would } else { before.saturating_sub(measured(d)) };
+            true
         }
-        if !may_remove(age_ns) {
+        Err(e) => {
+            if !dry_run {
+                done.freed = before.saturating_sub(measured(d));
+            }
+            done.failed = Some(e);
+            false
+        }
+    };
+    // Cargo's own ages apply at every collection.
+    if may_remove(CARGO_OWN_AGE_NS) && !clean(&mut done, None) {
+        return done;
+    }
+    let floor_ns = window_ns.max(PROTECTED_NS);
+    let floor = format!("{} seconds", floor_ns.div_ceil(1_000_000_000));
+    let (mut idle, within): (Vec<(&str, u64)>, Vec<(&str, u64)>) = CARGO_AGES.iter().partition(|(_, age_ns)| *age_ns > floor_ns);
+    idle.push((&floor, floor_ns));
+    let within: Vec<(&str, u64)> = within.into_iter().filter(|(_, age_ns)| *age_ns < floor_ns).collect();
+    // What the downloads that may go would free, where that is not worth it.
+    let mut too_little: Option<String> = None;
+    for (bound, ages) in [(goal, idle), (working_goal, within)] {
+        let needed = still_needed(bound, total, available, done.freed, frees_disk);
+        // The last age is the shortest: what it leaves, the others do too.
+        let Some(&(shortest, shortest_ns)) = ages.last().filter(|(_, age_ns)| needed > 0 && may_remove(*age_ns)) else { continue };
+        let gain = match cargo_gc(d, lock, Some(shortest), true) {
+            // A dry run removed nothing before this: what it counted is in this too.
+            Ok((_, would)) => would.saturating_sub(if dry_run { done.freed } else { 0 }),
+            Err(e) => {
+                done.failed = Some(e);
+                return done;
+            }
+        };
+        if gain < needed.div_ceil(WORTH_DOWNLOADING_AGAIN) {
+            too_little = (gain > 0).then(|| format!("removing those unused for {} would free {} of the {} the bounds still need, and builds would download them again", span(shortest_ns), util::human_bytes(gain), util::human_bytes(needed)));
             continue;
         }
-        match cargo_gc(d, lock, age, dry_run) {
-            Ok((s, would)) => {
-                summary = s;
-                after = if dry_run { before.saturating_sub(would) } else { measured(d) };
+        too_little = None;
+        for (age, age_ns) in ages {
+            if still_needed(bound, total, available, done.freed, frees_disk) == 0 {
+                break;
             }
-            // What it removed before it failed is counted.
-            Err(e) => return (before.saturating_sub(if dry_run { after } else { measured(d) }), summary, Some(e)),
+            if may_remove(age_ns) && !clean(&mut done, Some(age)) {
+                return done;
+            }
         }
     }
-    (before.saturating_sub(after), summary, None)
+    let stays = before.saturating_sub(done.freed);
+    if stays > 0 && still_needed(goal, total, available, done.freed, frees_disk) > 0 {
+        let why = too_little.unwrap_or_else(|| {
+            if window_ns > PROTECTED_NS && still_needed(working_goal, total, available, done.freed, frees_disk) == 0 {
+                format!("the work in hand: used within the {} of cache.working-window", span(window_ns))
+            } else {
+                "used in the last 15 minutes".to_string()
+            }
+        });
+        done.left = Some(Left { kind: Kind::Registry, path: Some(d.cargo_home.clone()), count: 1, bytes: stays, why });
+    }
+    done
 }
 
 /// What the cache holds by kind, measured again (after a collection).
@@ -2537,6 +2605,100 @@ mod tests {
         let done = collect(&c, Some(&d), None, &roomy, None, false, None).unwrap();
         assert!(fs::read_to_string(&asked).unwrap().contains("clean gc"));
         assert!(done.cargo_left.is_none());
+    }
+
+    /// A Cargo home with a `.crate` of each size in `crates` last used so many seconds ago, and a
+    /// Cargo that cleans it as Cargo does: what was not used for the age it is given (30 days
+    /// without one), or with `--dry-run` only what it says of it. With the `.crate` files.
+    #[cfg(unix)]
+    fn cargo_with_crates(home: &Path, crates: &[(&str, usize, u64)]) -> (Downloads, Vec<PathBuf>) {
+        let cargo_home = home.join("cargo");
+        let made = crates.iter().map(|&(name, bytes, ago_secs)| {
+            let p = cargo_home.join("registry/cache/index-1").join(name);
+            file(&p, bytes);
+            age(&p, ago_secs);
+            p
+        });
+        let made = made.collect();
+        let cargo = home.join("cargo-bin");
+        let script = r#"#!/bin/sh
+minutes=43200 dry=
+for a in "$@"; do case "$a" in
+  --dry-run) dry=1;;
+  --max-download-age=*) a=${a#*=}; n=${a%% *}
+    case "$a" in *day*) minutes=$((n * 1440));; *hour*) minutes=$((n * 60));; *minute*) minutes=$n;; *second*) minutes=$((n / 60));; *) exit 1;; esac;;
+esac; done
+files=$(find registry/cache -type f -mmin +$minutes)
+bytes=0 count=0
+for f in $files; do bytes=$((bytes + $(wc -c < "$f"))); count=$((count + 1)); [ -n "$dry" ] || rm "$f"; done
+if [ -n "$dry" ]; then echo "     Summary $count files, ${bytes}B total" >&2; else echo "     Removed $count files, ${bytes}B total" >&2; fi
+"#;
+        fs::write(&cargo, script).unwrap();
+        fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        (Downloads { cargo_home, cargo, runs: CargoRuns { dir: home.join("cargo-runs") } }, made)
+    }
+
+    // TEST0379: Over its size for build directories in use a collection keeps the crates of the work in hand, which go for the free space or gc --to
+    #[cfg(unix)]
+    #[test]
+    fn test0379_over_its_size_for_build_directories_in_use_a_collection_keeps_the_crates_of_the_work_in_hand_which_go_for_the_free_space_or_gc_to() {
+        let c = cache();
+        let home = c.parent().unwrap();
+        let build = build_dir(&c, "a-1", &workspace(&c, "a"), 2 * 3600, 900_000);
+        let _using = crate::builddir::in_use(&build).unwrap();
+        let (d, crates) = cargo_with_crates(home, &[("fetched-1.0.0.crate", 600_000, 2 * 3600), ("just-1.0.0.crate", 100_000, 60)]);
+        let policy = Policy { max_bytes: 500_000, min_free: 0, working_window_ns: EIGHT_HOURS_NS };
+        let left = |done: &Collected| done.left.iter().find(|l| l.kind == Kind::Registry).map(|l| (l.path.clone(), l.why.clone()));
+        let done = collect(&c, Some(&d), None, &policy, None, false, None).unwrap();
+        assert!(crates.iter().all(|p| p.exists()), "{:?}", done);
+        // It fell short, and says that the crates are part of what holds the room, and why.
+        assert!(done.unmet && done.removed.is_empty(), "{:?}", done);
+        assert_eq!(left(&done), Some((Some(d.cargo_home.clone()), "the work in hand: used within the 8 hours of cache.working-window".to_string())));
+        let line = &recent(&c, 1)[0];
+        assert!(line["left"].as_array().unwrap().iter().any(|l| l["kind"] == json!("crate and git downloads") && l["bytes"].as_u64() >= Some(700_000)), "{}", line);
+        // The size `qrust gc --to` asks for takes them, but for what was used just now; a dry run
+        // says so and removes nothing.
+        let done = collect(&c, Some(&d), None, &policy, Some(500_000), true, None).unwrap();
+        assert!(done.removed.iter().any(|r| r.kind == Kind::Registry && r.bytes == 600_000), "{:?}", done);
+        assert!(crates.iter().all(|p| p.exists()));
+        collect(&c, Some(&d), None, &policy, Some(500_000), false, None).unwrap();
+        assert!(!crates[0].exists() && crates[1].exists());
+        // So does the disk's free space.
+        let (d, crates) = cargo_with_crates(home, &[("fetched-1.0.0.crate", 600_000, 2 * 3600)]);
+        let disk = std::cell::Cell::new(1_000_000);
+        let short = Policy { max_bytes: u64::MAX, min_free: 1_200_000, working_window_ns: EIGHT_HOURS_NS };
+        let done = collect_on(&c, Some(&d), None, &short, None, false, None, &fixed_volume(&disk, &[])).unwrap();
+        assert!(!crates[0].exists() && !done.unmet, "{:?}", done);
+    }
+
+    // TEST0380: Crates unused for longer than the working window go for the size where that frees room worth it and stay where it does not
+    #[cfg(unix)]
+    #[test]
+    fn test0380_crates_unused_for_longer_than_the_working_window_go_for_the_size_where_that_frees_room_worth_it_and_stay_where_it_does_not() {
+        let c = cache();
+        let home = c.parent().unwrap();
+        let build = build_dir(&c, "a-1", &workspace(&c, "a"), 2 * 3600, 900_000);
+        let _using = crate::builddir::in_use(&build).unwrap();
+        // Twenty hours ago: under a day, and outside the window.
+        let (d, crates) = cargo_with_crates(home, &[("idle-1.0.0.crate", 600_000, 20 * 3600), ("fetched-1.0.0.crate", 100_000, 2 * 3600)]);
+        let policy = Policy { max_bytes: 1_200_000, min_free: 0, working_window_ns: EIGHT_HOURS_NS };
+        let done = collect(&c, Some(&d), None, &policy, None, false, None).unwrap();
+        assert!(!crates[0].exists() && crates[1].exists() && !done.unmet, "{:?}", done);
+        // They go too where the bound stays out of reach and they bring the cache much nearer.
+        let (d, crates) = cargo_with_crates(home, &[("idle-1.0.0.crate", 600_000, 20 * 3600)]);
+        let far = Policy { max_bytes: 100_000, ..policy };
+        let done = collect(&c, Some(&d), None, &far, None, false, None).unwrap();
+        assert!(!crates[0].exists() && done.unmet, "{:?}", done);
+        // What frees less than a tenth of the room still needed stays, and it says so.
+        let (d, crates) = cargo_with_crates(home, &[("idle-1.0.0.crate", 40_000, 20 * 3600)]);
+        let done = collect(&c, Some(&d), None, &far, None, false, None).unwrap();
+        assert!(crates[0].exists() && done.unmet, "{:?}", done);
+        let why = done.left.iter().find(|l| l.kind == Kind::Registry).map(|l| l.why.clone()).unwrap_or_default();
+        assert!(why.starts_with("removing those unused for 8 hours would free ") && why.ends_with("the bounds still need, and builds would download them again"), "{}", why);
+        // Without a window, only what was used in the last 15 minutes is kept from the size.
+        let (d, crates) = cargo_with_crates(home, &[("idle-1.0.0.crate", 600_000, 3600), ("just-1.0.0.crate", 100_000, 60)]);
+        collect(&c, Some(&d), None, &Policy { working_window_ns: 0, ..far }, None, false, None).unwrap();
+        assert!(!crates[0].exists() && crates[1].exists());
     }
 
     // TEST0298: A collection whose Cargo fails records what it removed all the same
