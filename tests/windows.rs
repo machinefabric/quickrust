@@ -169,20 +169,27 @@ fn test0377_on_windows_the_compiler_driver_compiles_what_rustc_compiles_and_earl
     let differ: Vec<&String> = stock.iter().filter(|(k, v)| ours[*k] != **v).map(|(k, _)| k).collect();
     assert!(differ.is_empty(), "outputs that differ from rustc's: {:?}", differ);
 
-    // An edit of a body `mid` cannot observe: `mid` is restored as it was, `base` is compiled, and
-    // the program says what the edit makes it say.
+    // An edit of a body `mid` cannot observe. With debug information (a dev build's own), `mid`
+    // carries the checksum of `base`'s source, which a debugger holds the source to: it is compiled
+    // again. Without, `mid` is restored as it was. The program says what the edit makes it say.
     let (w, base) = cutoff_workspace(&sb);
-    let cargo = || {
+    let cargo = |debug: Option<&str>| {
         let mut c = sb.cargo(&w);
-        c.env("QRUST_EARLY_CUTOFF", "auto");
+        c.env("QRUST_EARLY_CUTOFF", "auto").args(["run", "-q"]);
+        if let Some(d) = debug {
+            c.env("CARGO_PROFILE_DEV_DEBUG", d);
+        }
         c
     };
-    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "hello-1 <2>\n");
-    assert!(cache_details(&sb).iter().all(|d| !d.contains("driver_failure")), "{:#?}", cache_details(&sb));
-    let text = fs::read_to_string(&base).unwrap();
-    fs::write(&base, text.replace("\"hello\"", "\"howdy\"")).unwrap();
-    assert_eq!(stdout(&ok(cargo().args(["run", "-q"]))), "howdy-1 <2>\n");
-    let results = cache_results(&sb);
-    assert!(results.contains(&("mid".to_string(), "hit".to_string())), "{:#?}", cache_details(&sb));
-    assert!(results.iter().any(|(n, r)| n == "base" && r != "hit"), "{:#?}", cache_details(&sb));
+    for (debug, restored) in [(None, false), (Some("0"), true)] {
+        let text = fs::read_to_string(&base).unwrap();
+        assert_eq!(stdout(&ok(&mut cargo(debug))), "hello-1 <2>\n");
+        assert!(cache_details(&sb).iter().all(|d| !d.contains("driver_failure")), "{:#?}", cache_details(&sb));
+        fs::write(&base, text.replace("\"hello\"", "\"howdy\"")).unwrap();
+        assert_eq!(stdout(&ok(&mut cargo(debug))), "howdy-1 <2>\n");
+        let results = cache_results(&sb);
+        assert!(results.iter().any(|(n, r)| n == "mid" && (r == "hit") == restored), "debug {:?}: {:#?}", debug, cache_details(&sb));
+        assert!(results.iter().any(|(n, r)| n == "base" && r != "hit"), "debug {:?}: {:#?}", debug, cache_details(&sb));
+        fs::write(&base, text).unwrap();
+    }
 }
