@@ -1394,6 +1394,31 @@ fn links(sb: &Sandbox) -> Vec<(String, String)> {
     out
 }
 
+// TEST0378: Undoing an edit that dependents can observe restores every crate it had compiled again
+#[test]
+fn test0378_undoing_an_edit_that_dependents_can_observe_restores_every_crate_it_had_compiled_again() {
+    let sb = Sandbox::new("cutoff-undo");
+    let (w, base) = cutoff_workspace(&sb);
+    build_driver(&sb, &w);
+    let cargo = || {
+        let mut c = sb.cargo(&w);
+        c.env("QRUST_EARLY_CUTOFF", "auto");
+        c
+    };
+    ok(cargo().arg("build"));
+    let text = fs::read_to_string(&base).unwrap();
+    fs::write(&base, text.replace("<{}>", "[{}]")).unwrap();
+    ok(cargo().arg("build"));
+    assert!(cache_results(&sb).iter().all(|(_, r)| r != "hit"), "{:#?}", cache_details(&sb));
+    // What the first build stored is as it was stored, though the second wrote the same outputs.
+    fs::write(&base, text).unwrap();
+    ok(cargo().arg("build"));
+    let results = cache_results(&sb);
+    for library in ["base", "mid"] {
+        assert!(results.contains(&(library.to_string(), "hit".to_string())), "{:#?}", cache_details(&sb));
+    }
+}
+
 // TEST0216: A crate that reexports another is compiled again after any edit of it
 #[test]
 fn test0216_a_crate_that_reexports_another_is_compiled_again_after_any_edit_of_it() {

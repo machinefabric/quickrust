@@ -812,7 +812,10 @@ impl Job {
                 continue;
             }
             let dst = tmp.join(&name);
-            if name.ends_with(".d") || fs::hard_link(&p, &dst).is_err() {
+            // Not linked: what the next compilation of the unit writes over in place, which would
+            // change the entry with it.
+            let written_in_place = name.ends_with(".d") || name.ends_with(".qrust-svh");
+            if written_in_place || fs::hard_link(&p, &dst).is_err() {
                 fs::copy(&p, &dst).map_err(|e| e.to_string())?;
             }
             // What the entry holds, hashed from the entry itself. An output dependents link
